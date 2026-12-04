@@ -1,0 +1,29 @@
+{
+  "name": "gsc-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for Google Search Console",
+  "type": "module",
+  "bin": {
+    "gsc-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@googleapis/searchconsole": "^11.1.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}
