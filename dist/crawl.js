@@ -107,11 +107,13 @@ export async function crawl(starts, inScope, opts) {
                     page.noindex = /noindex|\bnone\b/i.test([res.headers.get("x-robots-tag") ?? "", ...head.metaRobots].join(" "));
                     if (head.canonical[0])
                         page.canonical = head.canonical[0];
+                    page.outlinks = [];
                     for (const link of new Set(parseBody(res.body, res.url).links)) {
                         const target = new URL(link);
                         // Cloudflare's /cdn-cgi/ endpoints (e.g. email obfuscation) aren't real pages.
                         if (!inScope(target) || target.pathname.startsWith("/cdn-cgi/"))
                             continue;
+                        page.outlinks.push(link);
                         const known = pages.get(link);
                         if (known) {
                             known.inlinks++;

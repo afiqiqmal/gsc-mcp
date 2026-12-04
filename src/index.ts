@@ -1,13 +1,22 @@
 #!/usr/bin/env node
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { auth, searchconsole } from "@googleapis/searchconsole";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { searchconsole } from "@googleapis/searchconsole";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import {
+  aggregate,
+  biggestLosses,
   brandSplit,
+  changePoint,
+  classifyDrop,
+  type DropSignal,
+  incidentsNear,
+  linkOpportunities,
+  type SearchIncident,
+  shiftDate,
   cannibalization,
   compactRows,
   ctrAnomalies,
@@ -24,6 +33,7 @@ import {
   type Row,
   wilson95,
 } from "./analysis.js";
+import { AUTH_COMMAND, type Credentials, defaultKeyFile, findKeyFile, loadCredentials, runAuthFlow } from "./auth.js";
 import { crawl } from "./crawl.js";
 import {
   collectSitemapUrls,
@@ -38,42 +48,35 @@ import {
 } from "./web.js";
 
 const readOnly = process.env.GSC_READONLY === "true";
-const defaultKeyFile = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "gsc-mcp", "key.json");
-const keyFile =
-  process.env.GSC_KEY_FILE ??
-  (existsSync(defaultKeyFile) ? defaultKeyFile : undefined) ??
-  process.env.GOOGLE_APPLICATION_CREDENTIALS;
+const keyFile = findKeyFile();
+
+if (process.argv[2] === "auth") {
+  try {
+    await runAuthFlow(keyFile, readOnly);
+    process.exit(0);
+  } catch (err) {
+    console.error(`gsc-mcp auth: ${(err as Error).message}`);
+    process.exit(1);
+  }
+}
 
 if (!keyFile) {
   console.error(
-    `gsc-mcp: no service-account key found. Put it at ${defaultKeyFile}, or set GSC_KEY_FILE to its path. Setup: https://github.com/afiqiqmal/gsc-mcp#setup`,
+    `gsc-mcp: no key found. Put a service-account key or an OAuth client JSON at ${defaultKeyFile}, or set GSC_KEY_FILE to its path. Setup: https://github.com/afiqiqmal/gsc-mcp#setup`,
   );
   process.exit(1);
 }
 
-let credentials: Record<string, string>;
+let credentials: Credentials;
 try {
-  credentials = JSON.parse(readFileSync(keyFile, "utf8"));
+  credentials = loadCredentials(keyFile, readOnly);
 } catch (err) {
-  console.error(`gsc-mcp: cannot read key file ${keyFile}: ${(err as Error).message}`);
+  console.error(`gsc-mcp: ${(err as Error).message}`);
   process.exit(1);
 }
 
-const gsc = searchconsole({
-  version: "v1",
-  auth: new auth.JWT({
-    email: credentials.client_email,
-    key: credentials.private_key,
-    scopes: [
-      readOnly
-        ? "https://www.googleapis.com/auth/webmasters.readonly"
-        : "https://www.googleapis.com/auth/webmasters",
-    ],
-  }),
-});
-
-// PageSpeed Insights accepts any OAuth token and bills the token's project; "openid" is the smallest scope.
-const psiAuth = new auth.JWT({ email: credentials.client_email, key: credentials.private_key, scopes: ["openid"] });
+const gsc = searchconsole({ version: "v1", auth: credentials.client });
+const psiAuth = credentials.psiClient;
 const psiKey = process.env.PAGESPEED_API_KEY ?? process.env.GOOGLE_API_KEY;
 
 async function psiRequest(params: Record<string, string>, timeoutMs: number) {
@@ -87,7 +90,7 @@ async function psiRequest(params: Record<string, string>, timeoutMs: number) {
 
 /** How to fix a PageSpeed API error that isn't about the page itself; undefined otherwise. */
 function psiFix(status: number, message = ""): string | undefined {
-  const project = credentials.project_id ?? "your project";
+  const project = credentials.projectId ?? "your project";
   const enable = `enable the PageSpeed Insights API for project ${project}: https://console.cloud.google.com/apis/library/pagespeedonline.googleapis.com?project=${project}`;
   const useKey =
     "or create an API key (APIs & Services → Credentials → Create credentials → API key, restricted to PageSpeed Insights API) and add it to the server as PAGESPEED_API_KEY";
@@ -110,7 +113,7 @@ async function probePageSpeed(): Promise<string | undefined> {
 }
 const pageSpeedProblem = await probePageSpeed();
 
-const server = new McpServer({ name: "gsc-mcp", version: "0.4.1" });
+const server = new McpServer({ name: "gsc-mcp", version: "0.5.0" });
 
 const exportDir = () => process.env.GSC_EXPORT_DIR ?? join(tmpdir(), "gsc-mcp-exports");
 const AUTO_EXPORT_CHARS = 100_000;
@@ -142,9 +145,11 @@ async function run(fn: () => Promise<unknown>) {
     return ok(await fn());
   } catch (err) {
     const e = err as { code?: number; message?: string };
+    const message = e.message ?? String(err);
+    const hint = /invalid_grant/.test(message) ? ` Sign-in expired or was revoked: run ${AUTH_COMMAND}, then restart the MCP client.` : "";
     return {
       isError: true,
-      content: [{ type: "text" as const, text: `${e.code ? `Google API error ${e.code}` : "Error"}: ${e.message ?? String(err)}` }],
+      content: [{ type: "text" as const, text: `${e.code ? `Google API error ${e.code}` : "Error"}: ${message}${hint}` }],
     };
   }
 }
@@ -289,6 +294,39 @@ async function sitemapRoots(siteUrl: string, sitemapUrl?: string): Promise<strin
   const roots = [...new Set([...submitted, ...declared])];
   if (!roots.length) throw new Error("No sitemaps in Search Console or robots.txt; pass sitemapUrl");
   return roots;
+}
+
+/** Fetches each URL and labels it ok, redirect, 4xx, 5xx or error. */
+function checkLive(siteUrl: string, urls: string[], ua?: string) {
+  const inScope = propertyScope(siteUrl);
+  return mapLimit(urls, 4, async (url) => {
+    try {
+      const res = await scopedFetch(url, inScope, { maxBytes: 5_000_000, userAgent: ua });
+      const verdict = res.status >= 500 ? "5xx" : res.status >= 400 ? "4xx" : res.redirects.length ? "redirect" : "ok";
+      return { verdict, status: res.status as number | undefined, ...(res.redirects.length ? { finalUrl: res.url } : {}) };
+    } catch (err) {
+      const message = (err as Error).message;
+      const offsite = message.includes("outside this Search Console property");
+      return { verdict: offsite ? "redirect" : "error", status: undefined, error: message };
+    }
+  });
+}
+
+const STATUS_FEED = "https://status.search.google.com/incidents.json";
+
+/** Google Search Status Dashboard incidents (about the last year); throws when unreachable. */
+async function searchIncidents(): Promise<SearchIncident[]> {
+  const res = await fetch(STATUS_FEED, { signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`status dashboard returned ${res.status}`);
+  const list = (await res.json()) as { external_desc?: string; begin?: string; end?: string; affected_products?: { title?: string }[] }[];
+  return list
+    .filter((i) => i.begin)
+    .map((i) => ({
+      name: i.external_desc ?? "",
+      begin: i.begin!,
+      ...(i.end ? { end: i.end } : {}),
+      products: (i.affected_products ?? []).map((p) => p.title ?? "").filter(Boolean),
+    }));
 }
 
 const userAgent = z
@@ -763,19 +801,8 @@ server.registerTool(
         .map((r) => ({ url: r.keys?.[0] ?? "", before: metrics(r), after: metrics(now.get(r.keys?.[0] ?? "")) }))
         .filter((c) => c.after.impressions <= c.before.impressions * (1 - minDrop))
         .sort((a, b) => b.before.impressions - a.before.impressions);
-      const inScope = propertyScope(siteUrl);
-      const ua = uaString(userAgent);
-      const checked = await mapLimit(candidates.slice(0, maxChecks), 4, async (c) => {
-        try {
-          const res = await scopedFetch(c.url, inScope, { maxBytes: 5_000_000, userAgent: ua });
-          const verdict = res.status >= 500 ? "5xx" : res.status >= 400 ? "4xx" : res.redirects.length ? "redirect" : "ok";
-          return { ...c, verdict, status: res.status, ...(res.redirects.length ? { finalUrl: res.url } : {}) };
-        } catch (err) {
-          const message = (err as Error).message;
-          const offsite = message.includes("outside this Search Console property");
-          return { ...c, verdict: offsite ? "redirect" : "error", error: message };
-        }
-      });
+      const live = await checkLive(siteUrl, candidates.slice(0, maxChecks).map((c) => c.url), uaString(userAgent));
+      const checked = candidates.slice(0, maxChecks).map((c, i) => ({ ...c, ...live[i] }));
       const counts: Record<string, number> = {};
       for (const c of checked) counts[c.verdict] = (counts[c.verdict] ?? 0) + 1;
       return {
@@ -954,10 +981,173 @@ server.registerTool(
 );
 
 server.registerTool(
+  "diagnose_drop",
+  {
+    description:
+      "Explain a traffic drop in one call: totals vs the previous period, the day clicks fell, Google updates and incidents around it (from the Google Search Status Dashboard, about the last 12 months), whether the same periods last year dipped too, which pages, queries, devices, countries and search appearances lost the most, and for the pages that lost most their live HTTP status and Google index status. Returns likely causes, strongest first. Uses ~15 Search Analytics queries plus inspectPages URL inspections.",
+    inputSchema: {
+      siteUrl,
+      startDate: date.describe("Current (dropped) period start"),
+      endDate: date.describe("Current period end"),
+      previousStartDate: date.optional().describe("Defaults to the same-length period right before startDate"),
+      previousEndDate: date.optional(),
+      type: searchType,
+      dataState,
+      limit: z.number().int().min(1).max(50).default(10).describe("Losers listed per dimension"),
+      inspectPages: z.number().int().min(0).max(20).default(5).describe("Biggest losing pages to fetch live and run URL Inspection on (inspection quota: 2,000/day per property)"),
+      userAgent,
+    },
+  },
+  ({ siteUrl, startDate, endDate, previousStartDate, previousEndDate, limit, inspectPages, userAgent, ...shared }) =>
+    run(async () => {
+      if (!!previousStartDate !== !!previousEndDate) throw new Error("Give both previousStartDate and previousEndDate, or neither");
+      const previous = previousStartDate ? { startDate: previousStartDate, endDate: previousEndDate! } : previousPeriod(startDate, endDate);
+      const current = { startDate, endDate };
+      // 364 days keeps weekdays aligned for the year-ago comparison.
+      const yearAgo = (r: { startDate: string; endDate: string }) => ({ startDate: shiftDate(r.startDate, -364), endDate: shiftDate(r.endDate, -364) });
+      const dims = ["page", "query", "device", "country", "searchAppearance"] as const;
+      const [curTotal, prevTotal, lyCur, lyPrev, daily, incidents, ...byDim] = await Promise.all([
+        rows(siteUrl, { ...shared, ...current }),
+        rows(siteUrl, { ...shared, ...previous }),
+        rows(siteUrl, { ...shared, ...yearAgo(current) }),
+        rows(siteUrl, { ...shared, ...yearAgo(previous) }),
+        rows(siteUrl, { ...shared, startDate: previous.startDate, endDate, dimensions: ["date"], rowLimit: 1000 }),
+        searchIncidents().catch((err: Error) => err),
+        ...dims.flatMap((d) => [
+          allRows(siteUrl, { ...shared, ...current, dimensions: [d] }),
+          allRows(siteUrl, { ...shared, ...previous, dimensions: [d] }),
+        ]),
+      ]);
+      const c = metrics(curTotal[0]);
+      const p = metrics(prevTotal[0]);
+      const losses = Object.fromEntries(dims.map((d, i) => [d, biggestLosses(byDim[i * 2].rows, byDim[i * 2 + 1].rows, limit)]));
+      const drop = changePoint(daily);
+      const lastYear = lyPrev[0] ? { current: metrics(lyCur[0]), previous: metrics(lyPrev[0]) } : undefined;
+      const signals: DropSignal[] = classifyDrop(c, p, { lastYear, pageLoss: { topShare: losses.page.topShare, count: limit } });
+
+      const nearby = incidents instanceof Error ? undefined : incidentsNear(incidents, previous.startDate, endDate, drop?.date);
+      const update = nearby?.find(
+        (i) => i.products.includes("Ranking") && i.daysFromStartToDrop !== undefined && i.daysFromStartToDrop >= -3 && i.daysFromStartToDrop <= 21,
+      );
+      if (update && signals[0]?.cause !== "no_drop") {
+        signals.unshift({
+          cause: "google_update",
+          evidence: `Clicks fell around ${drop!.date}, ${update.daysFromStartToDrop} days after the ${update.name} started (${update.begin.slice(0, 10)}).`,
+        });
+      }
+
+      const topPages = losses.page.rows.slice(0, inspectPages).map((r) => String(r.keys[0]));
+      const [live, index] = await Promise.all([
+        checkLive(siteUrl, topPages, uaString(userAgent)),
+        mapLimit(topPages, 2, (u) => inspect(siteUrl, u)),
+      ]);
+      const pageChecks = topPages.map((url, i) => ({ url, live: live[i], index: index[i] }));
+      const problems = pageChecks.filter(
+        (x) => x.live.verdict !== "ok" || ("verdict" in x.index && x.index.verdict && x.index.verdict !== "PASS") || ("canonicalMismatch" in x.index && x.index.canonicalMismatch),
+      );
+      if (problems.length && signals[0]?.cause !== "no_drop") {
+        signals.unshift({
+          cause: "page_problems",
+          evidence: `${problems.length} of the ${pageChecks.length} biggest losing pages are broken, redirecting, not indexed, or canonicalized elsewhere: ${problems.map((x) => x.url).join(", ")}.`,
+        });
+      }
+      return {
+        current: { ...current, ...c },
+        previous: { ...previous, ...p },
+        delta: diff(c, p),
+        likelyCauses: signals,
+        dropStartedAround: drop ?? "not enough days to tell",
+        googleIncidents: incidents instanceof Error ? `Could not read ${STATUS_FEED}: ${incidents.message}` : nearby,
+        ...(lastYear ? { lastYear: { ...lastYear, delta: diff(lastYear.current, lastYear.previous) } } : { lastYear: "no data a year ago" }),
+        biggestLosses: Object.fromEntries(
+          Object.entries(losses).map(([d, l]) => [
+            d,
+            { totalClicksLost: l.totalLoss, topShare: l.topShare, rows: l.rows.map((r) => ({ key: r.keys[0], status: r.status, current: r.current, previous: r.previous, delta: r.delta })) },
+          ]),
+        ),
+        pageChecks,
+        ...(byDim.every((r) => r.complete) ? {} : { note: "Some dimensions had over 100k rows; the least-clicked rows were not compared" }),
+      };
+    }),
+);
+
+server.registerTool(
+  "internal_link_opportunities",
+  {
+    description:
+      "Find pages Google already shows on page 1-2 (by impressions and position) that have few internal links, and suggest pages to link from: pages that rank for the same queries and don't link there yet, with the top query as anchor text. Also lists pages with search impressions that the crawl found no internal link to. Crawls the site (throttled, respects robots.txt), so it takes a while on big sites.",
+    inputSchema: {
+      siteUrl,
+      startDate: date,
+      endDate: date,
+      type: searchType,
+      dataState,
+      startUrls: z.array(z.string().url()).max(10).optional().describe("Defaults to the property's home page"),
+      maxPages: z.number().int().min(1).max(3000).default(500),
+      maxDepth: z.number().int().min(0).max(10).default(5),
+      delayMs: z.number().int().min(0).max(10_000).default(500),
+      concurrency: z.number().int().min(1).max(6).default(2),
+      respectRobots: z.boolean().default(true),
+      userAgent,
+      minImpressions: z.number().int().min(0).default(100),
+      minPosition: z.number().min(1).default(3).describe("Pages already at the top gain little from more links"),
+      maxPosition: z.number().min(1).default(20),
+      maxInlinks: z.number().int().min(0).default(3).describe("Only pages with at most this many internal links"),
+      sourcesPerPage: z.number().int().min(1).max(20).default(5),
+      limit: z.number().int().min(1).max(200).default(25),
+    },
+  },
+  ({ siteUrl, startDate, endDate, type, dataState, startUrls, maxPages, maxDepth, delayMs, concurrency, respectRobots, userAgent, limit, ...opts }) =>
+    run(async () => {
+      const [result, data] = await Promise.all([
+        crawl(startUrls ?? [homeUrl(siteUrl)], propertyScope(siteUrl), {
+          maxPages,
+          maxDepth,
+          concurrency,
+          delayMs,
+          respectRobots,
+          userAgent: uaString(userAgent),
+        }),
+        allRows(siteUrl, { startDate, endDate, type, dataState, dimensions: ["page", "query"] }),
+      ]);
+      const pages = [...result.pages.values()]
+        .filter((p) => p.outlinks && (p.status ?? 0) < 300 && !p.finalUrl)
+        .map((p) => ({ url: p.url, inlinks: p.inlinks, depth: p.depth, outlinks: p.outlinks! }));
+      const strip = (u: string) => (u.endsWith("/") ? u.slice(0, -1) : u);
+      const seen = new Set([...result.pages.keys()].map(strip));
+      const perPage = new Map<string, Row[]>();
+      for (const r of data.rows) {
+        const page = r.keys?.[0] ?? "";
+        perPage.set(page, [...(perPage.get(page) ?? []), r]);
+      }
+      const unlinked = [...perPage]
+        .map(([url, rs]) => ({ url, ...aggregate(rs) }))
+        .filter((x) => x.impressions >= opts.minImpressions && !seen.has(strip(x.url)))
+        .sort((a, b) => b.impressions - a.impressions);
+      return {
+        crawl: {
+          complete: result.complete,
+          fetched: pages.length,
+          ...(result.complete ? {} : { note: "Crawl hit maxPages/maxDepth or was rate-limited, so internal link counts are lower bounds." }),
+        },
+        opportunities: linkOpportunities(pages, data.rows, { ...opts, limit }),
+        noInternalLinksFound: {
+          count: unlinked.length,
+          pages: unlinked.slice(0, limit),
+          note: result.complete
+            ? "The crawl reached every linked page and never found these, so nothing links to them (orphans), or they are on hosts the crawl did not start from."
+            : "The crawl stopped early, so some of these may just be deeper than it went.",
+        },
+        ...(data.complete ? {} : { gscNote: "Over 100k page/query rows; the least-clicked were not used" }),
+      };
+    }),
+);
+
+server.registerTool(
   "page_speed",
   {
     description:
-      `${pageSpeedProblem ? `NOT READY at server start: ${pageSpeedProblem} Tell the user this instead of calling it. ` : ""}Core Web Vitals from Google's PageSpeed Insights API: real-user field data (CrUX) for the URL and its origin (LCP, INP, CLS, FCP, TTFB with good/needs-improvement/poor), plus the Lighthouse lab score. Takes ~10-30s per URL. Uses the service account's project quota (needs the PageSpeed Insights API enabled there), or PAGESPEED_API_KEY if set.`,
+      `${pageSpeedProblem ? `NOT READY at server start: ${pageSpeedProblem} Tell the user this instead of calling it. ` : ""}Core Web Vitals from Google's PageSpeed Insights API: real-user field data (CrUX) for the URL and its origin (LCP, INP, CLS, FCP, TTFB with good/needs-improvement/poor), plus the Lighthouse lab score. Takes ~10-30s per URL. Uses the quota of the Google Cloud project behind the key (needs the PageSpeed Insights API enabled there), or PAGESPEED_API_KEY if set.`,
     inputSchema: {
       siteUrl,
       urls: z.array(z.string().url()).min(1).max(5),

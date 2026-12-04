@@ -313,3 +313,199 @@ export function toCsv(columns: string[], rows: unknown[][]): string {
   };
   return [columns, ...rows].map((r) => r.map(cell).join(",")).join("\n") + "\n";
 }
+
+/**
+ * Day where clicks shift down the most: the largest drop between the `window`-day
+ * means before and after it. Expects rows with keys [date]; undefined with too few days.
+ */
+export function changePoint(daily: Row[], window = 7) {
+  const days = [...daily].sort((a, b) => (a.keys?.[0] ?? "").localeCompare(b.keys?.[0] ?? ""));
+  if (days.length < window * 2) return undefined;
+  const mean = (from: number, to: number) => days.slice(from, to).reduce((n, r) => n + (r.clicks ?? 0), 0) / (to - from);
+  let best: { date: string; clicksPerDayBefore: number; clicksPerDayAfter: number; changePct: number | null } | undefined;
+  let bestDelta = 0;
+  for (let i = window; i <= days.length - window; i++) {
+    const before = mean(i - window, i);
+    const after = mean(i, i + window);
+    if (after - before < bestDelta) {
+      bestDelta = after - before;
+      best = {
+        date: days[i].keys?.[0] ?? "",
+        clicksPerDayBefore: round(before, 1),
+        clicksPerDayAfter: round(after, 1),
+        changePct: before ? round(((after - before) / before) * 100, 1) : null,
+      };
+    }
+  }
+  return best;
+}
+
+/** Rows that lost the most clicks, plus the share of the dimension's total loss the top `limit` explain. */
+export function biggestLosses(current: Row[], previous: Row[], limit: number) {
+  const losers = compareRows(current, previous, Infinity)
+    .filter((r) => r.delta.clicks < 0)
+    .sort((a, b) => a.delta.clicks - b.delta.clicks);
+  const totalLoss = losers.reduce((n, r) => n - r.delta.clicks, 0);
+  const top = losers.slice(0, limit);
+  const topLoss = top.reduce((n, r) => n - r.delta.clicks, 0);
+  return { totalLoss, topShare: totalLoss ? round(topLoss / totalLoss, 3) : 0, rows: top };
+}
+
+/** YYYY-MM-DD moved by `days` (negative = earlier). */
+export function shiftDate(day: string, days: number): string {
+  return fmt(parse(day) + days * DAY);
+}
+
+export interface DropSignal {
+  cause: "no_drop" | "google_update" | "page_problems" | "ranking" | "demand_or_seasonal" | "coverage" | "ctr" | "concentrated";
+  evidence: string;
+}
+
+/**
+ * Plain-language likely causes, strongest first. `lastYear` is the same two periods a year
+ * earlier (to spot seasonality); `concentration` is the page dimension's biggestLosses result.
+ */
+export function classifyDrop(
+  current: Metrics,
+  previous: Metrics,
+  opts: { lastYear?: { current: Metrics; previous: Metrics }; pageLoss?: { topShare: number; count: number } } = {},
+): DropSignal[] {
+  const d = diff(current, previous);
+  if (d.clicksPct === null || d.clicksPct > -5) {
+    const evidence =
+      d.clicksPct === null
+        ? "There were no clicks in the previous period to compare with."
+        : d.clicksPct >= 0
+          ? `Clicks rose ${d.clicksPct}%; there is no drop to explain.`
+          : `Clicks changed ${d.clicksPct}%, which is within normal noise.`;
+    return [{ cause: "no_drop", evidence }];
+  }
+  const signals: DropSignal[] = [];
+  const impPct = d.impressionsPct ?? 0;
+  const ctrPct = previous.ctr ? ((current.ctr - previous.ctr) / previous.ctr) * 100 : 0;
+  const ly = opts.lastYear;
+  const lyPct = ly && ly.previous.clicks ? ((ly.current.clicks - ly.previous.clicks) / ly.previous.clicks) * 100 : undefined;
+  if (lyPct !== undefined && lyPct <= d.clicksPct / 2) {
+    signals.push({
+      cause: "demand_or_seasonal",
+      evidence: `The same two periods last year also dropped ${round(lyPct, 1)}% in clicks, so much of this ${d.clicksPct}% drop is likely seasonal.`,
+    });
+  }
+  if (d.position >= 1) {
+    signals.push({ cause: "ranking", evidence: `Average position worsened by ${d.position} (${previous.position} → ${current.position}).` });
+  }
+  if (impPct <= -15 && Math.abs(d.position) < 1 && !signals.some((s) => s.cause === "demand_or_seasonal")) {
+    signals.push({
+      cause: opts.pageLoss && opts.pageLoss.topShare >= 0.6 ? "coverage" : "demand_or_seasonal",
+      evidence:
+        opts.pageLoss && opts.pageLoss.topShare >= 0.6
+          ? `Impressions fell ${impPct}% with steady position, and a few pages carry most of the loss: check they are still indexed and live.`
+          : `Impressions fell ${impPct}% with steady position across many pages: less search demand, or results moved to SERP features.`,
+    });
+  }
+  if (ctrPct <= -15 && Math.abs(d.position) < 0.5) {
+    signals.push({
+      cause: "ctr",
+      evidence: `CTR fell ${round(ctrPct, 1)}% at a steady position: a SERP feature (AI Overview, ads, snippets) or a worse title/description is taking clicks.`,
+    });
+  }
+  if (opts.pageLoss && opts.pageLoss.topShare >= 0.6 && !signals.some((s) => s.cause === "coverage")) {
+    signals.push({
+      cause: "concentrated",
+      evidence: `The top ${opts.pageLoss.count} pages explain ${round(opts.pageLoss.topShare * 100, 0)}% of lost clicks: fix those pages first.`,
+    });
+  }
+  return signals;
+}
+
+/** A Google Search Status Dashboard incident (core/spam update, indexing or serving issue). */
+export interface SearchIncident {
+  name: string;
+  begin: string;
+  end?: string;
+  products: string[];
+}
+
+/** Incidents overlapping [from, to] (YYYY-MM-DD), each with the days between its start and the drop. */
+export function incidentsNear(incidents: SearchIncident[], from: string, to: string, dropDate?: string) {
+  const lo = parse(from);
+  const hi = parse(to) + DAY;
+  return incidents
+    .filter((i) => Date.parse(i.begin) < hi && (i.end ? Date.parse(i.end) : Infinity) >= lo)
+    .sort((a, b) => Date.parse(a.begin) - Date.parse(b.begin))
+    .map((i) => ({
+      ...i,
+      ...(dropDate ? { daysFromStartToDrop: Math.round((parse(dropDate) - Date.parse(i.begin.slice(0, 10) + "T00:00:00Z")) / DAY) } : {}),
+    }));
+}
+
+/** A crawled page as linkOpportunities needs it. */
+export interface LinkPage {
+  url: string;
+  inlinks: number;
+  depth: number;
+  outlinks: string[];
+}
+
+/**
+ * Pages Google already shows (impressions, position minPosition..maxPosition) that have
+ * few internal links, each with pages to link from: pages ranking for the same queries
+ * that do not link to it yet, ordered by clicks. Expects pageQueryRows keys [page, query].
+ */
+export function linkOpportunities(
+  pages: LinkPage[],
+  pageQueryRows: Row[],
+  opts: { minImpressions: number; minPosition: number; maxPosition: number; maxInlinks: number; sourcesPerPage: number; limit: number },
+) {
+  const strip = (u: string) => (u.endsWith("/") ? u.slice(0, -1) : u);
+  const crawled = new Map(pages.map((p) => [strip(p.url), p]));
+  const byPage = new Map<string, { m: Row[]; queries: Map<string, Metrics> }>();
+  const byQuery = new Map<string, Map<string, Metrics>>();
+  for (const r of pageQueryRows) {
+    const [page, query] = r.keys ?? [];
+    if (!page || !query) continue;
+    const p = strip(page);
+    const m = metrics(r);
+    const entry = byPage.get(p) ?? { m: [] as Row[], queries: new Map<string, Metrics>() };
+    entry.m.push(r);
+    entry.queries.set(query, m);
+    byPage.set(p, entry);
+    const q = byQuery.get(query) ?? new Map<string, Metrics>();
+    q.set(p, m);
+    byQuery.set(query, q);
+  }
+  const pageClicks = new Map([...byPage].map(([p, e]) => [p, aggregate(e.m).clicks]));
+  const out = [];
+  for (const [url, entry] of byPage) {
+    const page = crawled.get(url);
+    if (!page) continue;
+    const total = aggregate(entry.m);
+    if (total.impressions < opts.minImpressions || total.position < opts.minPosition || total.position > opts.maxPosition) continue;
+    if (page.inlinks > opts.maxInlinks) continue;
+    const topQueries = [...entry.queries].sort((a, b) => b[1].impressions - a[1].impressions).slice(0, 5);
+    const sources = new Map<string, { shared: string[]; clicks: number }>();
+    for (const [query] of topQueries) {
+      for (const [other] of byQuery.get(query) ?? []) {
+        if (other === url) continue;
+        const src = crawled.get(other);
+        if (!src || src.outlinks.some((l) => strip(l) === url)) continue;
+        const s = sources.get(other) ?? { shared: [], clicks: pageClicks.get(other) ?? 0 };
+        s.shared.push(query);
+        sources.set(other, s);
+      }
+    }
+    out.push({
+      url: page.url,
+      ...total,
+      inlinks: page.inlinks,
+      depth: page.depth,
+      topQueries: topQueries.map(([q, m]) => ({ query: q, impressions: m.impressions, position: m.position })),
+      suggestedAnchor: topQueries[0]?.[0],
+      linkFrom: [...sources]
+        .sort((a, b) => b[1].shared.length - a[1].shared.length || b[1].clicks - a[1].clicks)
+        .slice(0, opts.sourcesPerPage)
+        .map(([u, s]) => ({ url: crawled.get(u)!.url, sharedQueries: s.shared, clicks: s.clicks })),
+    });
+  }
+  return out.sort((a, b) => b.impressions - a.impressions).slice(0, opts.limit);
+}

@@ -105,6 +105,8 @@ test("crawl counts inlinks, finds broken links, respects robots and limits", asy
     assert.equal(r.pages.get(`${base}/missing`).foundOn, `${base}/a`);
     assert.deepEqual(r.blockedByRobots, [`${base}/secret`]);
     assert.equal(r.pages.has("https://other.com/"), false);
+    assert.deepEqual(r.pages.get(`${base}/a`).outlinks, [`${base}/b`, `${base}/missing`]);
+    assert.equal(r.pages.get(`${base}/missing`).outlinks, undefined);
     const limited = await crawl([`${base}/`], inScope, { maxPages: 2, maxDepth: 5, concurrency: 1, delayMs: 0, respectRobots: true });
     assert.equal(limited.complete, false);
   } finally {
