@@ -20,8 +20,8 @@ MCP server for [Google Search Console](https://search.google.com/search-console)
 | `sitemap_urls` | Read sitemap XML (Search Console and robots.txt sitemaps, following indexes): list or filter URLs, check if URLs are listed |
 | `sitemap_index_audit` | Estimate indexing at scale: inspect a random sample of sitemap URLs (or pages with impressions) and total by coverage state, with a 95% range |
 | `check_pages_live` | Fetch live pages (optionally as Googlebot): status, redirects, X-Robots-Tag, meta robots, canonical, title, meta description and length, H1 count, word count, internal links, JSON-LD types and validity, lang, hreflang (optionally checks return links), robots.txt verdict |
-| `crawl_site` | Crawl internal links with page and depth limits: status codes, broken links and a page linking to them, fewest incoming links, noindex/canonicalized pages, sitemap URLs the crawl never reached (likely orphans) |
-| `page_speed` | Core Web Vitals from PageSpeed Insights: real-user (CrUX) LCP, INP, CLS, FCP, TTFB for the URL and origin, plus the Lighthouse score |
+| `crawl_site` | Crawl internal links with page and depth limits, throttled (`delayMs`, default 500 ms, raised to robots.txt `Crawl-delay`) and backing off on HTTP 429 using `Retry-After`; pages still rate-limited are reported apart from broken links: status codes, broken links and a page linking to them, fewest incoming links, noindex/canonicalized pages, sitemap URLs the crawl never reached (likely orphans) |
+| `page_speed` | Core Web Vitals from PageSpeed Insights: real-user (CrUX) LCP, INP, CLS, FCP, TTFB for the URL and origin, plus the Lighthouse score. Checked at startup: if the API isn't enabled or the key is invalid, the tool says how to fix it before anyone calls it |
 | `submit_sitemap` | Submit or resubmit a sitemap (hidden when `GSC_READONLY=true`) |
 | `delete_sitemap` | Remove a sitemap from Search Console (hidden when `GSC_READONLY=true`) |
 
@@ -79,7 +79,7 @@ For **each** property:
 claude mcp add gsc -- npx -y --allow-git=all github:afiqiqmal/gsc-mcp
 ```
 
-npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.4.0`.
+npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.4.1`.
 
 ### 7. Check it works
 

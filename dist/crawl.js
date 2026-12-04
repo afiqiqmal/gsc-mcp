@@ -1,4 +1,24 @@
 import { parseBody, parseHead, robotsAllows, scopedFetch } from "./web.js";
+const MAX_RETRIES = 3;
+const MAX_WAIT_MS = 60_000;
+const MAX_DELAY_MS = 10_000;
+/** Consecutive pages still 429 after retries before the crawl gives up. */
+const GIVE_UP_AFTER = 5;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Retry-After as seconds or an HTTP date, in ms; undefined when absent or unparseable. */
+export function retryAfterMs(header, now = Date.now()) {
+    if (!header)
+        return undefined;
+    if (/^\d+(\.\d+)?$/.test(header.trim()))
+        return Number(header) * 1000;
+    const t = Date.parse(header);
+    return Number.isNaN(t) ? undefined : Math.max(0, t - now);
+}
+/** First Crawl-delay in robots.txt, in ms. */
+export function crawlDelayMs(robotsTxt) {
+    const m = robotsTxt.match(/^\s*crawl-delay\s*:\s*(\d+(?:\.\d+)?)/im);
+    return m ? Number(m[1]) * 1000 : undefined;
+}
 const strip = (u) => {
     const url = new URL(u);
     url.hash = "";
@@ -23,12 +43,42 @@ export async function crawl(starts, inScope, opts) {
         pages.set(url, { url, depth: 0, inlinks: 0 });
     let fetched = 0;
     let complete = true;
+    const maxDelay = opts.maxDelayMs ?? MAX_DELAY_MS;
+    let delay = opts.delayMs;
+    if (opts.respectRobots && frontier[0]) {
+        const robotsDelay = crawlDelayMs(await robotsFor(new URL(frontier[0]).origin));
+        if (robotsDelay)
+            delay = Math.max(delay, Math.min(robotsDelay, maxDelay));
+    }
+    let nextSlot = 0;
+    let retries = 0;
+    let consecutive429 = 0;
+    let stoppedEarly;
+    const throttle = async () => {
+        const now = Date.now();
+        const start = Math.max(now, nextSlot);
+        nextSlot = start + delay;
+        if (start > now)
+            await sleep(start - now);
+    };
+    const politeFetch = async (url) => {
+        for (let attempt = 0;; attempt++) {
+            await throttle();
+            const res = await scopedFetch(url, inScope, { maxBytes: 5_000_000, accept: "text/html,*/*", userAgent: opts.userAgent });
+            if (res.status !== 429 || attempt >= MAX_RETRIES)
+                return res;
+            retries++;
+            delay = Math.min(Math.max(delay * 2, 250), maxDelay);
+            const wait = Math.min(retryAfterMs(res.headers.get("retry-after")) ?? 2000 * 2 ** attempt, MAX_WAIT_MS);
+            nextSlot = Math.max(nextSlot, Date.now() + wait);
+        }
+    };
     for (let depth = 0; frontier.length; depth++) {
         const next = [];
         let cursor = 0;
         const worker = async () => {
             while (cursor < frontier.length) {
-                if (fetched >= opts.maxPages) {
+                if (fetched >= opts.maxPages || stoppedEarly) {
                     complete = false;
                     return;
                 }
@@ -40,8 +90,15 @@ export async function crawl(starts, inScope, opts) {
                 }
                 fetched++;
                 try {
-                    const res = await scopedFetch(url, inScope, { maxBytes: 5_000_000, accept: "text/html,*/*", userAgent: opts.userAgent });
+                    const res = await politeFetch(url);
                     page.status = res.status;
+                    consecutive429 = res.status === 429 ? consecutive429 + 1 : 0;
+                    // A rate-limited page's links are unknown, so the crawl can't be complete.
+                    if (res.status === 429)
+                        complete = false;
+                    if (consecutive429 >= GIVE_UP_AFTER) {
+                        stoppedEarly = `Stopped after ${GIVE_UP_AFTER} pages in a row stayed rate-limited (429) despite backing off`;
+                    }
                     if (res.url !== url)
                         page.finalUrl = res.url;
                     if (!(res.headers.get("content-type") ?? "").includes("html") || res.status >= 400)
@@ -76,9 +133,9 @@ export async function crawl(starts, inScope, opts) {
         await Promise.all(Array.from({ length: opts.concurrency }, worker));
         if (fetched >= opts.maxPages && next.length)
             complete = false;
-        if (fetched >= opts.maxPages)
+        if (fetched >= opts.maxPages || stoppedEarly)
             break;
         frontier = next;
     }
-    return { pages, complete, blockedByRobots };
+    return { pages, complete, blockedByRobots, rateLimit: { retries, finalDelayMs: delay, ...(stoppedEarly ? { stoppedEarly } : {}) } };
 }

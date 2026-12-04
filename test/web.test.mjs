@@ -96,7 +96,7 @@ test("crawl counts inlinks, finds broken links, respects robots and limits", asy
   const base = `http://127.0.0.1:${server.address().port}`;
   const inScope = (u) => u.origin === base;
   try {
-    const r = await crawl([`${base}/`], inScope, { maxPages: 50, maxDepth: 5, concurrency: 2, respectRobots: true });
+    const r = await crawl([`${base}/`], inScope, { maxPages: 50, maxDepth: 5, concurrency: 2, delayMs: 0, respectRobots: true });
     assert.equal(r.complete, true);
     assert.equal(r.pages.get(`${base}/b`).inlinks, 2);
     assert.equal(r.pages.get(`${base}/b`).noindex, true);
@@ -105,8 +105,66 @@ test("crawl counts inlinks, finds broken links, respects robots and limits", asy
     assert.equal(r.pages.get(`${base}/missing`).foundOn, `${base}/a`);
     assert.deepEqual(r.blockedByRobots, [`${base}/secret`]);
     assert.equal(r.pages.has("https://other.com/"), false);
-    const limited = await crawl([`${base}/`], inScope, { maxPages: 2, maxDepth: 5, concurrency: 1, respectRobots: true });
+    const limited = await crawl([`${base}/`], inScope, { maxPages: 2, maxDepth: 5, concurrency: 1, delayMs: 0, respectRobots: true });
     assert.equal(limited.complete, false);
+  } finally {
+    server.close();
+  }
+});
+
+import { crawlDelayMs, retryAfterMs } from "../dist/crawl.js";
+
+test("retryAfterMs reads seconds and HTTP dates", () => {
+  assert.equal(retryAfterMs("3"), 3000);
+  assert.equal(retryAfterMs(new Date(10_000).toUTCString(), 4_000), 6000);
+  assert.equal(retryAfterMs(null), undefined);
+  assert.equal(retryAfterMs("soon"), undefined);
+});
+
+test("crawlDelayMs reads robots.txt", () => {
+  assert.equal(crawlDelayMs("User-agent: *\nCrawl-delay: 1.5\n"), 1500);
+  assert.equal(crawlDelayMs("User-agent: *\n"), undefined);
+});
+
+test("crawl backs off on 429, spaces requests, reports persistent 429s", async () => {
+  const hits = { "/flaky": 0 };
+  const starts = [];
+  const server = createServer((req, res) => {
+    starts.push(Date.now());
+    if (req.url === "/flaky" && hits["/flaky"]++ < 2) return res.writeHead(429, { "retry-after": "0" }).end();
+    if (req.url === "/always") return res.writeHead(429, { "retry-after": "0" }).end();
+    const body = req.url === "/" ? '<a href="/flaky">f</a><a href="/always">a</a>' : "ok";
+    res.writeHead(200, { "content-type": "text/html" }).end(body);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const r = await crawl([`${base}/`], (u) => u.origin === base, { maxPages: 10, maxDepth: 2, concurrency: 1, delayMs: 50, maxDelayMs: 300, respectRobots: false });
+    assert.equal(r.pages.get(`${base}/flaky`).status, 200);
+    assert.equal(r.pages.get(`${base}/always`).status, 429);
+    assert.equal(r.complete, false);
+    assert.equal(r.rateLimit.retries, 5);
+    assert.equal(r.rateLimit.finalDelayMs, 300);
+    // Skip the first gap: the first request's server-side timestamp also includes connection setup.
+    const gaps = starts.slice(1).map((t, i) => t - starts[i]).slice(1);
+    assert.ok(Math.min(...gaps) >= 45, `requests too close: ${gaps}`);
+  } finally {
+    server.close();
+  }
+});
+
+test("crawl stops when every page stays rate-limited", async () => {
+  const server = createServer((req, res) => {
+    if (req.url === "/") return res.writeHead(200, { "content-type": "text/html" }).end([1, 2, 3, 4, 5, 6, 7].map((i) => `<a href="/p${i}">x</a>`).join(""));
+    res.writeHead(429, { "retry-after": "0" }).end();
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const r = await crawl([`${base}/`], (u) => u.origin === base, { maxPages: 50, maxDepth: 2, concurrency: 1, delayMs: 0, maxDelayMs: 10, respectRobots: false });
+    assert.match(r.rateLimit.stoppedEarly ?? "", /rate-limited/);
+    assert.equal(r.complete, false);
+    assert.equal([...r.pages.values()].filter((p) => p.status === 429).length, 5);
   } finally {
     server.close();
   }

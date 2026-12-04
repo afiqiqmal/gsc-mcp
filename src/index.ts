@@ -74,8 +74,43 @@ const gsc = searchconsole({
 
 // PageSpeed Insights accepts any OAuth token and bills the token's project; "openid" is the smallest scope.
 const psiAuth = new auth.JWT({ email: credentials.client_email, key: credentials.private_key, scopes: ["openid"] });
+const psiKey = process.env.PAGESPEED_API_KEY ?? process.env.GOOGLE_API_KEY;
 
-const server = new McpServer({ name: "gsc-mcp", version: "0.4.0" });
+async function psiRequest(params: Record<string, string>, timeoutMs: number) {
+  const api = new URL("https://www.googleapis.com/pagespeedonline/v5/runPagespeed");
+  for (const [k, v] of Object.entries(params)) api.searchParams.set(k, v);
+  if (psiKey) api.searchParams.set("key", psiKey);
+  const headers: Record<string, string> = psiKey ? {} : { Authorization: `Bearer ${(await psiAuth.getAccessToken()).token}` };
+  const res = await fetch(api, { headers, signal: AbortSignal.timeout(timeoutMs) });
+  return { status: res.status, data: (await res.json()) as Record<string, unknown> & { error?: { message?: string } } };
+}
+
+/** How to fix a PageSpeed API error that isn't about the page itself; undefined otherwise. */
+function psiFix(status: number, message = ""): string | undefined {
+  const project = credentials.project_id ?? "your project";
+  const enable = `enable the PageSpeed Insights API for project ${project}: https://console.cloud.google.com/apis/library/pagespeedonline.googleapis.com?project=${project}`;
+  const useKey =
+    "or create an API key (APIs & Services → Credentials → Create credentials → API key, restricted to PageSpeed Insights API) and add it to the server as PAGESPEED_API_KEY";
+  if (status === 403 && /has not been used|is disabled|SERVICE_DISABLED/i.test(message)) {
+    return psiKey ? `PageSpeed Insights API is disabled for this API key's project. Enable it there.` : `To use page_speed, ${enable}, ${useKey}.`;
+  }
+  if (status === 429) return `PageSpeed quota used up. Wait, or ${psiKey ? "raise the key's quota" : `${enable}, ${useKey}`}.`;
+  if (status === 400 && /API key not valid/i.test(message)) return "PAGESPEED_API_KEY is not a valid API key.";
+  return undefined;
+}
+
+/** Quick startup check (an invalid URL is rejected with 400 when the API is usable) so the tool description can warn before a call fails. */
+async function probePageSpeed(): Promise<string | undefined> {
+  try {
+    const { status, data } = await psiRequest({ url: "invalid" }, 3000);
+    return psiFix(status, data.error?.message);
+  } catch {
+    return undefined;
+  }
+}
+const pageSpeedProblem = await probePageSpeed();
+
+const server = new McpServer({ name: "gsc-mcp", version: "0.4.1" });
 
 const exportDir = () => process.env.GSC_EXPORT_DIR ?? join(tmpdir(), "gsc-mcp-exports");
 const AUTO_EXPORT_CHARS = 100_000;
@@ -820,12 +855,14 @@ server.registerTool(
   "crawl_site",
   {
     description:
-      "Crawl the property's internal links (breadth-first, depth and page limits) and report status codes, broken internal links with a page linking to them, pages with few incoming links, noindex/canonicalized pages, and sitemap URLs the crawl never reached (likely orphans). Optionally details specific URLs (depth, incoming links).",
+      "Crawl the property's internal links (breadth-first, depth and page limits, throttled with delayMs and backing off on HTTP 429 using Retry-After) and report status codes, rate-limited pages separately, broken internal links with a page linking to them, pages with few incoming links, noindex/canonicalized pages, and sitemap URLs the crawl never reached (likely orphans). Optionally details specific URLs (depth, incoming links).",
     inputSchema: {
       siteUrl,
       startUrls: z.array(z.string().url()).max(10).optional().describe("Defaults to the property's home page"),
       maxPages: z.number().int().min(1).max(3000).default(300),
       maxDepth: z.number().int().min(0).max(10).default(4),
+      delayMs: z.number().int().min(0).max(10_000).default(500).describe("Minimum gap between requests; raised to robots.txt Crawl-delay and doubled on 429"),
+      concurrency: z.number().int().min(1).max(6).default(2),
       respectRobots: z.boolean().default(true),
       userAgent,
       compareWithSitemaps: z.boolean().default(true).describe("Report sitemap URLs not found by the crawl"),
@@ -833,13 +870,14 @@ server.registerTool(
       limit: z.number().int().min(1).max(200).default(25).describe("Max entries per list"),
     },
   },
-  ({ siteUrl, startUrls, maxPages, maxDepth, respectRobots, userAgent, compareWithSitemaps, report, limit }) =>
+  ({ siteUrl, startUrls, maxPages, maxDepth, delayMs, concurrency, respectRobots, userAgent, compareWithSitemaps, report, limit }) =>
     run(async () => {
       const inScope = propertyScope(siteUrl);
       const result = await crawl(startUrls ?? [homeUrl(siteUrl)], inScope, {
         maxPages,
         maxDepth,
-        concurrency: 4,
+        concurrency,
+        delayMs,
         respectRobots,
         userAgent: uaString(userAgent),
       });
@@ -847,7 +885,7 @@ server.registerTool(
       const fetched = pages.filter((p) => p.status !== undefined || p.error);
       const statusCounts: Record<string, number> = {};
       for (const p of fetched) {
-        const k = p.error ? "error" : `${String(p.status).slice(0, 1)}xx`;
+        const k = p.error ? "error" : p.status === 429 ? "429 rate-limited" : `${String(p.status).slice(0, 1)}xx`;
         statusCounts[k] = (statusCounts[k] ?? 0) + 1;
       }
       const variant = (u: string) => (u.endsWith("/") ? u.slice(0, -1) : `${u}/`);
@@ -869,13 +907,24 @@ server.registerTool(
         }
       }
       const lookup = (u: string) => result.pages.get(u) ?? result.pages.get(variant(u));
+      const rateLimited = fetched.filter((p) => p.status === 429);
       return {
         complete: result.complete,
         discovered: pages.length,
         fetched: fetched.length,
         statusCounts,
+        rateLimit: {
+          ...result.rateLimit,
+          ...(rateLimited.length
+            ? {
+                stillRateLimited: rateLimited.length,
+                examples: rateLimited.slice(0, limit).map((p) => p.url),
+                note: "These returned 429 even after backing off: the server is throttling the crawler, they are not broken. Retry with a higher delayMs and lower concurrency.",
+              }
+            : {}),
+        },
         brokenLinks: fetched
-          .filter((p) => (p.status ?? 0) >= 400 || p.error)
+          .filter((p) => ((p.status ?? 0) >= 400 && p.status !== 429) || p.error)
           .slice(0, limit)
           .map((p) => ({ url: p.url, status: p.status, error: p.error, linkedFrom: p.foundOn, inlinks: p.inlinks })),
         fewestInlinks: fetched
@@ -908,7 +957,7 @@ server.registerTool(
   "page_speed",
   {
     description:
-      "Core Web Vitals from Google's PageSpeed Insights API: real-user field data (CrUX) for the URL and its origin (LCP, INP, CLS, FCP, TTFB with good/needs-improvement/poor), plus the Lighthouse lab score. Takes ~10-30s per URL. Uses the service account's project quota (enable the PageSpeed Insights API there), or PAGESPEED_API_KEY if set.",
+      `${pageSpeedProblem ? `NOT READY at server start: ${pageSpeedProblem} Tell the user this instead of calling it. ` : ""}Core Web Vitals from Google's PageSpeed Insights API: real-user field data (CrUX) for the URL and its origin (LCP, INP, CLS, FCP, TTFB with good/needs-improvement/poor), plus the Lighthouse lab score. Takes ~10-30s per URL. Uses the service account's project quota (needs the PageSpeed Insights API enabled there), or PAGESPEED_API_KEY if set.`,
     inputSchema: {
       siteUrl,
       urls: z.array(z.string().url()).min(1).max(5),
@@ -919,7 +968,6 @@ server.registerTool(
     run(async () => {
       const inScope = propertyScope(siteUrl);
       for (const u of urls) if (!inScope(new URL(u))) throw new Error(`${u} is outside this Search Console property`);
-      const key = process.env.PAGESPEED_API_KEY ?? process.env.GOOGLE_API_KEY;
       type Field = { metrics?: Record<string, { percentile?: number; category?: string }>; overall_category?: string; origin_fallback?: boolean };
       const field = (f?: Field) =>
         f?.metrics
@@ -930,21 +978,18 @@ server.registerTool(
             }
           : "no field data (not enough Chrome traffic)";
       return mapLimit(urls, 2, async (url) => {
-        const api = new URL("https://www.googleapis.com/pagespeedonline/v5/runPagespeed");
-        api.searchParams.set("url", url);
-        api.searchParams.set("strategy", strategy);
-        api.searchParams.set("category", "PERFORMANCE");
-        if (key) api.searchParams.set("key", key);
         try {
-          const headers: Record<string, string> = key ? {} : { Authorization: `Bearer ${(await psiAuth.getAccessToken()).token}` };
-          const res = await fetch(api, { headers, signal: AbortSignal.timeout(120_000) });
-          const data = (await res.json()) as {
+          const res = await psiRequest({ url, strategy, category: "PERFORMANCE" }, 120_000);
+          const data = res.data as {
             error?: { message?: string };
             loadingExperience?: Field;
             originLoadingExperience?: Field;
             lighthouseResult?: { categories?: { performance?: { score?: number } }; audits?: Record<string, { displayValue?: string }> };
           };
-          if (!res.ok) throw new Error(`PageSpeed API ${res.status}: ${data.error?.message ?? res.statusText}`);
+          if (res.status !== 200) {
+            const fix = psiFix(res.status, data.error?.message);
+            throw new Error(fix ?? `PageSpeed API ${res.status}: ${data.error?.message ?? "request failed"}`);
+          }
           const audits = data.lighthouseResult?.audits ?? {};
           return {
             url,
