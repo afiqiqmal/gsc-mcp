@@ -62,6 +62,97 @@ export function quickWins(rows, opts) {
         .sort((a, b) => b.impressions - a.impressions)
         .slice(0, opts.limit);
 }
+/** week = Monday of the ISO week; month = YYYY-MM. */
+export function bucketDate(day, grain) {
+    if (grain === "month")
+        return day.slice(0, 7);
+    if (grain === "day")
+        return day;
+    const t = parse(day);
+    const weekday = (new Date(t).getUTCDay() + 6) % 7;
+    return fmt(t - weekday * DAY);
+}
+/** host = hostname; pathPrefix = host + first `depth` path segments, e.g. example.com/moe-school/ */
+export function groupPage(url, group, depth) {
+    if (group === "url")
+        return url;
+    let u;
+    try {
+        u = new URL(url);
+    }
+    catch {
+        return url;
+    }
+    if (group === "host")
+        return u.hostname;
+    const segments = u.pathname.split("/").filter(Boolean);
+    const prefix = segments.slice(0, depth);
+    const isDeeper = segments.length > depth || u.pathname.endsWith("/");
+    return `${u.hostname}/${prefix.join("/")}${prefix.length && isDeeper ? "/" : ""}`;
+}
+/** Re-buckets rows by coarser date or page keys. CTR is recomputed; position is impression-weighted. */
+export function regroup(rows, dimensions, opts) {
+    const dateIdx = dimensions.indexOf("date");
+    const pageIdx = dimensions.indexOf("page");
+    const acc = new Map();
+    for (const r of rows) {
+        const keys = [...(r.keys ?? [])];
+        if (dateIdx >= 0)
+            keys[dateIdx] = bucketDate(keys[dateIdx], opts.dateGrain);
+        if (pageIdx >= 0)
+            keys[pageIdx] = groupPage(keys[pageIdx], opts.pageGroup, opts.pathDepth);
+        const k = JSON.stringify(keys);
+        const a = acc.get(k) ?? { keys, clicks: 0, impressions: 0, weighted: 0 };
+        a.clicks += r.clicks ?? 0;
+        a.impressions += r.impressions ?? 0;
+        a.weighted += (r.position ?? 0) * (r.impressions ?? 0);
+        acc.set(k, a);
+    }
+    return [...acc.values()].map((a) => ({
+        keys: a.keys,
+        clicks: a.clicks,
+        impressions: a.impressions,
+        ctr: a.impressions ? a.clicks / a.impressions : 0,
+        position: a.impressions ? a.weighted / a.impressions : 0,
+    }));
+}
+/** Date-keyed rows in date order, everything else by clicks, like the API. */
+export function sortRows(rows, dimensions) {
+    const dateIdx = dimensions.indexOf("date");
+    return [...rows].sort((a, b) => dateIdx >= 0
+        ? (a.keys?.[dateIdx] ?? "").localeCompare(b.keys?.[dateIdx] ?? "") || (b.clicks ?? 0) - (a.clicks ?? 0)
+        : (b.clicks ?? 0) - (a.clicks ?? 0));
+}
+/** Column-oriented, rounded output: roughly a third of the size of the default rows. */
+export function compactRows(rows, dimensions) {
+    return {
+        columns: [...dimensions, "clicks", "impressions", "ctr", "position"],
+        rows: rows.map((r) => {
+            const m = metrics(r);
+            return [...(r.keys ?? []), m.clicks, m.impressions, m.ctr, Math.round(m.position * 10) / 10];
+        }),
+    };
+}
+/**
+ * Google drops rare/anonymized queries from query-level rows but keeps them in totals.
+ * `exact` is false when not every query row was returned, so the hidden share is overstated.
+ */
+export function hiddenQueries(total, rows, exact) {
+    const t = metrics(total);
+    const visibleClicks = rows.reduce((s, r) => s + (r.clicks ?? 0), 0);
+    const visibleImpressions = rows.reduce((s, r) => s + (r.impressions ?? 0), 0);
+    const share = (part, whole) => (whole ? round(Math.max(part, 0) / whole, 3) : 0);
+    return {
+        totalClicks: t.clicks,
+        totalImpressions: t.impressions,
+        hiddenClicks: Math.max(t.clicks - visibleClicks, 0),
+        hiddenImpressions: Math.max(t.impressions - visibleImpressions, 0),
+        hiddenClickShare: share(t.clicks - visibleClicks, t.clicks),
+        hiddenImpressionShare: share(t.impressions - visibleImpressions, t.impressions),
+        exact,
+        ...(exact ? {} : { note: "Over 100k query rows; shares shown are upper bounds." }),
+    };
+}
 /** Expects rows with keys [query, page]. */
 export function cannibalization(rows, opts) {
     const byQuery = new Map();
@@ -78,15 +169,30 @@ export function cannibalization(rows, opts) {
         .filter(([, pages]) => pages.length > 1)
         .map(([query, pages]) => {
         const total = pages.reduce((s, p) => s + p.m.impressions, 0);
+        const max = opts.maxPagesPerQuery ?? pages.length;
         return {
             query,
             totalImpressions: total,
             totalClicks: pages.reduce((s, p) => s + p.m.clicks, 0),
+            pageCount: pages.length,
             pages: pages
                 .sort((a, b) => b.m.impressions - a.m.impressions)
+                .slice(0, max)
                 .map((p) => ({ page: p.page, impressionShare: round(p.m.impressions / total, 3), ...p.m })),
+            ...(pages.length > max ? { pagesOmitted: pages.length - max } : {}),
         };
     })
         .sort((a, b) => b.totalImpressions - a.totalImpressions)
         .slice(0, opts.limit);
+}
+/** 95% Wilson interval for a sampled proportion, so small samples show their uncertainty. */
+export function wilson95(successes, n) {
+    if (!n)
+        return [0, 0];
+    const z = 1.96;
+    const p = successes / n;
+    const denom = 1 + (z * z) / n;
+    const centre = p + (z * z) / (2 * n);
+    const spread = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
+    return [round(Math.max(0, (centre - spread) / denom), 3), round(Math.min(1, (centre + spread) / denom), 3)];
 }

@@ -53,3 +53,76 @@ test("cannibalization groups queries with 2+ pages", () => {
   assert.equal(r[0].totalImpressions, 400);
   assert.deepEqual(r[0].pages.map((p) => [p.page, p.impressionShare]), [["/a", 0.75], ["/b", 0.25]]);
 });
+
+import { bucketDate, cannibalization as cannib, compactRows, groupPage, hiddenQueries, regroup, sortRows } from "../dist/analysis.js";
+
+test("bucketDate groups by ISO week (Monday) and month", () => {
+  assert.equal(bucketDate("2026-12-03", "week"), "2026-11-30");
+  assert.equal(bucketDate("2026-11-30", "week"), "2026-11-30");
+  assert.equal(bucketDate("2026-12-06", "week"), "2026-11-30");
+  assert.equal(bucketDate("2026-12-03", "month"), "2026-12");
+});
+
+test("groupPage by host and path prefix", () => {
+  assert.equal(groupPage("https://app.e.com/x/y", "host", 1), "app.e.com");
+  assert.equal(groupPage("https://e.com/moe-school/a/b", "pathPrefix", 1), "e.com/moe-school/");
+  assert.equal(groupPage("https://e.com/moe-school", "pathPrefix", 1), "e.com/moe-school");
+  assert.equal(groupPage("https://e.com/", "pathPrefix", 1), "e.com/");
+  assert.equal(groupPage("https://e.com/a/b/c", "pathPrefix", 2), "e.com/a/b/");
+});
+
+test("regroup sums clicks and weights position by impressions", () => {
+  const out = regroup(
+    [
+      { keys: ["https://e.com/s/a", "2026-12-01"], clicks: 10, impressions: 100, position: 2 },
+      { keys: ["https://e.com/s/b", "2026-12-03"], clicks: 5, impressions: 300, position: 6 },
+    ],
+    ["page", "date"],
+    { dateGrain: "week", pageGroup: "pathPrefix", pathDepth: 1 },
+  );
+  assert.equal(out.length, 1);
+  assert.deepEqual(out[0].keys, ["e.com/s/", "2026-11-30"]);
+  assert.equal(out[0].clicks, 15);
+  assert.equal(out[0].impressions, 400);
+  assert.equal(out[0].position, 5);
+  assert.equal(out[0].ctr, 15 / 400);
+});
+
+test("sortRows orders by date when present, else clicks", () => {
+  const r = [{ keys: ["2026-12-02"], clicks: 1 }, { keys: ["2026-12-01"], clicks: 9 }];
+  assert.deepEqual(sortRows(r, ["date"]).map((x) => x.keys[0]), ["2026-12-01", "2026-12-02"]);
+  assert.deepEqual(sortRows(r, ["query"]).map((x) => x.clicks), [9, 1]);
+});
+
+test("compactRows is column-oriented", () => {
+  assert.deepEqual(compactRows([{ keys: ["q"], clicks: 1, impressions: 3, ctr: 0.333333, position: 4.56 }], ["query"]), {
+    columns: ["query", "clicks", "impressions", "ctr", "position"],
+    rows: [["q", 1, 3, 0.3333, 4.6]],
+  });
+});
+
+test("hiddenQueries reports anonymized share", () => {
+  const h = hiddenQueries({ clicks: 100, impressions: 1000 }, [{ clicks: 60, impressions: 400 }], true);
+  assert.equal(h.hiddenImpressions, 600);
+  assert.equal(h.hiddenImpressionShare, 0.6);
+  assert.equal(h.hiddenClickShare, 0.4);
+  assert.equal(h.note, undefined);
+  assert.ok(hiddenQueries({ clicks: 1, impressions: 1 }, [], false).note);
+});
+
+test("cannibalization caps pages per query", () => {
+  const rows = ["/a", "/b", "/c"].map((p, i) => ({ keys: ["q", p], impressions: 100 - i }));
+  const [r] = cannib(rows, { minImpressions: 0, limit: 5, maxPagesPerQuery: 2 });
+  assert.equal(r.pages.length, 2);
+  assert.equal(r.pageCount, 3);
+  assert.equal(r.pagesOmitted, 1);
+});
+
+import { wilson95 } from "../dist/analysis.js";
+
+test("wilson95 gives a sane interval", () => {
+  assert.deepEqual(wilson95(3, 10), [0.108, 0.603]);
+  assert.deepEqual(wilson95(0, 0), [0, 0]);
+  const [lo, hi] = wilson95(100, 100);
+  assert.ok(lo > 0.96 && hi === 1);
+});

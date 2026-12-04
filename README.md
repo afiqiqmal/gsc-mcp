@@ -7,15 +7,20 @@ MCP server for [Google Search Console](https://search.google.com/search-console)
 | Tool | What it does |
 | --- | --- |
 | `list_sites` | Properties the account can access |
-| `search_analytics` | Clicks, impressions, CTR, position by query/page/country/device/date (up to 25k rows, ~16 months, ~2-3 day lag). `dataState: "all"` includes fresh data to match the dashboard |
+| `search_analytics` | Clicks, impressions, CTR, position by query/page/country/device/date (~16 months, ~2-3 day lag). Options: `dateGrain` week/month, `pageGroup` host/pathPrefix (e.g. all of `/moe-school/` as one row), `compact` output, `dataState: "all"` for fresh data. With the query dimension it also returns the share of hidden (anonymized) queries |
 | `inspect_url` | Index status, coverage, canonical, mobile usability, rich results (2,000/day per property) |
-| `compare_periods` | Two date ranges (MoM, YoY; previous period defaults to the same length right before) with totals, deltas and per-query/page changes, marking new and lost rows |
+| `compare_periods` | Two date ranges (MoM, YoY; previous period defaults to the same length right before) with totals, deltas and per-query/page changes, marking new and lost rows. Supports `pageGroup` |
 | `batch_inspect_urls` | Inspect up to 10 URLs at once: verdict, coverage, last crawl, canonical mismatch |
 | `quick_wins` | Queries (or query+page) at position 4–20 with many impressions, optional max CTR |
-| `cannibalization` | Queries where 2+ of your pages compete, with each page's impression share |
-| `list_sitemaps` | Submitted sitemaps |
+| `cannibalization` | Queries where 2+ of your pages compete, with each page's impression share (top 5 pages per query by default) |
+| `list_sitemaps` | Submitted sitemaps with errors, warnings and submitted counts. Google no longer fills the indexed count, so it is left out |
+| `sitemap_urls` | Read sitemap XML (Search Console and robots.txt sitemaps, following indexes): list or filter URLs, check if URLs are listed |
+| `sitemap_index_audit` | Estimate indexing at scale: inspect a random sample of sitemap URLs (or pages with impressions) and total by coverage state, with a 95% range |
+| `check_pages_live` | Fetch live pages: status, redirects, X-Robots-Tag, meta robots, canonical, lang, hreflang (optionally checks return links), robots.txt verdict |
 | `submit_sitemap` | Submit or resubmit a sitemap (hidden when `GSC_READONLY=true`) |
 | `delete_sitemap` | Remove a sitemap from Search Console (hidden when `GSC_READONLY=true`) |
+
+`sitemap_urls`, `sitemap_index_audit` and `check_pages_live` only fetch URLs inside the property (its domain and subdomains, or its URL prefix's origin).
 
 Requesting indexing is not available: Google offers no API for it.
 
@@ -66,7 +71,7 @@ For **each** property:
 claude mcp add gsc -- npx -y --allow-git=all github:afiqiqmal/gsc-mcp
 ```
 
-npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.2.1`.
+npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.3.0`.
 
 ### 7. Check it works
 
