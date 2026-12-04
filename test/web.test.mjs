@@ -56,3 +56,58 @@ test("sample returns n distinct items", () => {
   assert.equal(new Set(s).size, 3);
   assert.equal(sample([1, 2], 5).length, 2);
 });
+
+import { createServer } from "node:http";
+import { parseBody } from "../dist/web.js";
+import { crawl } from "../dist/crawl.js";
+
+test("parseBody finds links, H1s, words and JSON-LD", () => {
+  const b = parseBody(
+    `<html><head><title>x</title><script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"Organization"},{"@type":["WebPage","FAQPage"]}]}</script>
+     <script type="application/ld+json">{bad json</script></head>
+     <body><h1>Hello world</h1><h1 class="x">Again</h1><script>var a = "not words";</script>
+     <a href="/a#top">A</a><a href="/a">A2</a><a href="mailto:x@y">m</a><a href='https://other.com/'>o</a> it's three-part text</body></html>`,
+    "https://e.com/",
+  );
+  assert.equal(b.h1Count, 2);
+  assert.deepEqual(b.links, ["https://e.com/a", "https://other.com/"]);
+  assert.deepEqual(b.jsonLd[0], { types: ["Organization", "WebPage", "FAQPage"], valid: true });
+  assert.equal(b.jsonLd[1].valid, false);
+  assert.equal(b.wordCount, 10);
+});
+
+test("parseHead reads meta description", () => {
+  assert.equal(parseHead('<head><meta name="description" content=" Short desc "></head>', "https://e.com/").metaDescription, "Short desc");
+});
+
+test("crawl counts inlinks, finds broken links, respects robots and limits", async () => {
+  const pages = {
+    "/robots.txt": [200, "text/plain", "User-agent: *\nDisallow: /secret"],
+    "/": [200, "text/html", '<a href="/a">a</a><a href="/b">b</a><a href="/secret">s</a><a href="https://other.com/">x</a>'],
+    "/a": [200, "text/html", '<a href="/b">b</a><a href="/missing">m</a>'],
+    "/b": [200, "text/html", '<meta name="robots" content="noindex"><a href="/">home</a>'],
+    "/missing": [404, "text/html", "nope"],
+  };
+  const server = createServer((req, res) => {
+    const [status, type, body] = pages[req.url] ?? [404, "text/plain", ""];
+    res.writeHead(status, { "content-type": type }).end(body);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const inScope = (u) => u.origin === base;
+  try {
+    const r = await crawl([`${base}/`], inScope, { maxPages: 50, maxDepth: 5, concurrency: 2, respectRobots: true });
+    assert.equal(r.complete, true);
+    assert.equal(r.pages.get(`${base}/b`).inlinks, 2);
+    assert.equal(r.pages.get(`${base}/b`).noindex, true);
+    assert.equal(r.pages.get(`${base}/`).inlinks, 1);
+    assert.equal(r.pages.get(`${base}/missing`).status, 404);
+    assert.equal(r.pages.get(`${base}/missing`).foundOn, `${base}/a`);
+    assert.deepEqual(r.blockedByRobots, [`${base}/secret`]);
+    assert.equal(r.pages.has("https://other.com/"), false);
+    const limited = await crawl([`${base}/`], inScope, { maxPages: 2, maxDepth: 5, concurrency: 1, respectRobots: true });
+    assert.equal(limited.complete, false);
+  } finally {
+    server.close();
+  }
+});

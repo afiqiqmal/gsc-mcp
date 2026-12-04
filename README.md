@@ -7,20 +7,27 @@ MCP server for [Google Search Console](https://search.google.com/search-console)
 | Tool | What it does |
 | --- | --- |
 | `list_sites` | Properties the account can access |
-| `search_analytics` | Clicks, impressions, CTR, position by query/page/country/device/date (~16 months, ~2-3 day lag). Options: `dateGrain` week/month, `pageGroup` host/pathPrefix (e.g. all of `/moe-school/` as one row), `compact` output, `dataState: "all"` for fresh data. With the query dimension it also returns the share of hidden (anonymized) queries |
+| `search_analytics` | Clicks, impressions, CTR, position by query/page/country/device/date (~16 months, ~2-3 day lag). Options: `dateGrain` week/month; `pageGroup` host, pathPrefix or regex (e.g. all of `/moe-school/` as one row); `top` N plus an (others) row; `brandRegex` for a brand vs non-brand split; `compact` output; `exportFormat` csv/json writes every row to a file; `dataState: "all"` for fresh data. With the query dimension it also returns the share of hidden (anonymized) queries |
 | `inspect_url` | Index status, coverage, canonical, mobile usability, rich results (2,000/day per property) |
 | `compare_periods` | Two date ranges (MoM, YoY; previous period defaults to the same length right before) with totals, deltas and per-query/page changes, marking new and lost rows. Supports `pageGroup` |
 | `batch_inspect_urls` | Inspect up to 10 URLs at once: verdict, coverage, last crawl, canonical mismatch |
 | `quick_wins` | Queries (or query+page) at position 4–20 with many impressions, optional max CTR |
 | `cannibalization` | Queries where 2+ of your pages compete, with each page's impression share (top 5 pages per query by default) |
+| `ctr_anomalies` | Pages or queries whose CTR is far below the site's own CTR for that position, sorted by missed clicks |
+| `lost_pages` | Pages that lost their impressions since the previous period, fetched live and flagged when now 4xx, 5xx, redirecting or unreachable |
 | `list_sitemaps` | Submitted sitemaps with errors, warnings and submitted counts. Google no longer fills the indexed count, so it is left out |
+| `unsubmitted_sitemaps` | Sitemaps declared in robots.txt (and their children) that aren't submitted in Search Console |
 | `sitemap_urls` | Read sitemap XML (Search Console and robots.txt sitemaps, following indexes): list or filter URLs, check if URLs are listed |
 | `sitemap_index_audit` | Estimate indexing at scale: inspect a random sample of sitemap URLs (or pages with impressions) and total by coverage state, with a 95% range |
-| `check_pages_live` | Fetch live pages: status, redirects, X-Robots-Tag, meta robots, canonical, lang, hreflang (optionally checks return links), robots.txt verdict |
+| `check_pages_live` | Fetch live pages (optionally as Googlebot): status, redirects, X-Robots-Tag, meta robots, canonical, title, meta description and length, H1 count, word count, internal links, JSON-LD types and validity, lang, hreflang (optionally checks return links), robots.txt verdict |
+| `crawl_site` | Crawl internal links with page and depth limits: status codes, broken links and a page linking to them, fewest incoming links, noindex/canonicalized pages, sitemap URLs the crawl never reached (likely orphans) |
+| `page_speed` | Core Web Vitals from PageSpeed Insights: real-user (CrUX) LCP, INP, CLS, FCP, TTFB for the URL and origin, plus the Lighthouse score |
 | `submit_sitemap` | Submit or resubmit a sitemap (hidden when `GSC_READONLY=true`) |
 | `delete_sitemap` | Remove a sitemap from Search Console (hidden when `GSC_READONLY=true`) |
 
-`sitemap_urls`, `sitemap_index_audit` and `check_pages_live` only fetch URLs inside the property (its domain and subdomains, or its URL prefix's origin).
+Results over 100,000 characters are written to a JSON file (in `GSC_EXPORT_DIR`, default the system temp folder `gsc-mcp-exports`) and the reply gives its path.
+
+Tools that fetch pages or sitemaps only fetch URLs inside the property (its domain and subdomains, or its URL prefix's origin).
 
 Requesting indexing is not available: Google offers no API for it.
 
@@ -37,6 +44,7 @@ About 10 minutes, once. You need a Google account with access to the Search Cons
 
 1. Go to **APIs & Services → Library**.
 2. Search **Google Search Console API** → open it → **Enable**.
+3. Optional, for `page_speed`: also enable **PageSpeed Insights API**.
 
 ### 3. Create a service account and key
 
@@ -71,7 +79,7 @@ For **each** property:
 claude mcp add gsc -- npx -y --allow-git=all github:afiqiqmal/gsc-mcp
 ```
 
-npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.3.0`.
+npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.4.0`.
 
 ### 7. Check it works
 
@@ -99,6 +107,8 @@ All optional.
 | `GSC_KEY_FILE` | Key path, if not at `~/.config/gsc-mcp/key.json` |
 | `GOOGLE_APPLICATION_CREDENTIALS` | Used when neither `GSC_KEY_FILE` nor the default file exists |
 | `GSC_READONLY` | `true` uses the read-only scope and hides write tools |
+| `GSC_EXPORT_DIR` | Folder for exported files (default: system temp folder `gsc-mcp-exports`) |
+| `PAGESPEED_API_KEY` | API key for `page_speed`. Without it, `page_speed` uses the service account's project: enable the **PageSpeed Insights API** there |
 
 Key lookup order: `GSC_KEY_FILE` → `~/.config/gsc-mcp/key.json` (or `$XDG_CONFIG_HOME/gsc-mcp/key.json`) → `GOOGLE_APPLICATION_CREDENTIALS`.
 

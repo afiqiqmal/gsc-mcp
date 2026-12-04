@@ -1,6 +1,8 @@
 import { gunzipSync } from "node:zlib";
 
-const USER_AGENT = "Mozilla/5.0 (compatible; gsc-mcp; +https://github.com/afiqiqmal/gsc-mcp)";
+export const USER_AGENT = "Mozilla/5.0 (compatible; gsc-mcp; +https://github.com/afiqiqmal/gsc-mcp)";
+export const GOOGLEBOT_UA =
+  "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
 const TIMEOUT_MS = 20_000;
 const MAX_REDIRECTS = 5;
 
@@ -30,7 +32,7 @@ export interface FetchResult {
 export async function scopedFetch(
   url: string,
   inScope: (u: URL) => boolean,
-  opts: { maxBytes: number; accept?: string },
+  opts: { maxBytes: number; accept?: string; userAgent?: string },
 ): Promise<FetchResult> {
   let current = new URL(url);
   const redirects: string[] = [];
@@ -39,7 +41,7 @@ export async function scopedFetch(
     const res = await fetch(current, {
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT_MS),
-      headers: { "User-Agent": USER_AGENT, Accept: opts.accept ?? "*/*" },
+      headers: { "User-Agent": opts.userAgent ?? USER_AGENT, Accept: opts.accept ?? "*/*" },
     });
     const location = res.headers.get("location");
     if (res.status >= 300 && res.status < 400 && location) {
@@ -91,7 +93,7 @@ export function parseSitemap(xml: string): { kind: "index" | "urlset"; locs: str
 
 export interface SitemapCollection {
   urls: string[];
-  sitemaps: { url: string; urls: number; error?: string }[];
+  sitemaps: { url: string; urls: number; parent?: string; error?: string }[];
   truncated: boolean;
 }
 
@@ -102,6 +104,7 @@ export async function collectSitemapUrls(
   limits = { maxSitemaps: 100, maxUrls: 500_000 },
 ): Promise<SitemapCollection> {
   const queue = [...roots];
+  const parents = new Map<string, string>();
   const seen = new Set<string>();
   const urls = new Set<string>();
   const sitemaps: SitemapCollection["sitemaps"] = [];
@@ -118,9 +121,11 @@ export async function collectSitemapUrls(
       const res = await scopedFetch(next, inScope, { maxBytes: 60_000_000, accept: "application/xml,text/xml,*/*" });
       if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
       const { kind, locs } = parseSitemap(res.body);
+      const parent = parents.get(next);
       if (kind === "index") {
+        for (const loc of locs) if (!parents.has(loc)) parents.set(loc, next);
         queue.push(...locs);
-        sitemaps.push({ url: next, urls: 0 });
+        sitemaps.push({ url: next, urls: 0, ...(parent ? { parent } : {}) });
         continue;
       }
       for (const loc of locs) {
@@ -130,9 +135,9 @@ export async function collectSitemapUrls(
         }
         urls.add(loc);
       }
-      sitemaps.push({ url: next, urls: locs.length });
+      sitemaps.push({ url: next, urls: locs.length, ...(parent ? { parent } : {}) });
     } catch (err) {
-      sitemaps.push({ url: next, urls: 0, error: (err as Error).message });
+      sitemaps.push({ url: next, urls: 0, ...(parents.has(next) ? { parent: parents.get(next) } : {}), error: (err as Error).message });
     }
   }
   return { urls: [...urls], sitemaps, truncated };
@@ -148,6 +153,7 @@ const attrs = (tag: string) => {
 
 export interface PageHead {
   title?: string;
+  metaDescription?: string;
   lang?: string;
   canonical: string[];
   metaRobots: string[];
@@ -178,9 +184,63 @@ export function parseHead(html: string, baseUrl: string): PageHead {
       if (rel.includes("alternate") && a.hreflang && a.href) out.hreflang.push({ hreflang: a.hreflang, href: abs(a.href) });
     } else if (["robots", "googlebot"].includes((a.name ?? "").toLowerCase()) && a.content) {
       out.metaRobots.push(`${a.name.toLowerCase()}: ${a.content}`);
+    } else if ((a.name ?? "").toLowerCase() === "description" && a.content !== undefined && out.metaDescription === undefined) {
+      out.metaDescription = a.content.trim();
     }
   }
   return out;
+}
+
+export interface PageBody {
+  h1Count: number;
+  wordCount: number;
+  links: string[];
+  jsonLd: { types: string[]; valid: boolean; error?: string }[];
+}
+
+/** Links (absolute, no fragment, deduplicated), H1s, visible word count and JSON-LD blocks. */
+export function parseBody(html: string, baseUrl: string): PageBody {
+  const jsonLd: PageBody["jsonLd"] = [];
+  for (const m of html.matchAll(/<script\b[^>]*type\s*=\s*["']?application\/ld\+json["']?[^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      const types = new Set<string>();
+      const walk = (node: unknown) => {
+        if (Array.isArray(node)) return node.forEach(walk);
+        if (!node || typeof node !== "object") return;
+        const t = (node as Record<string, unknown>)["@type"];
+        for (const x of Array.isArray(t) ? t : t ? [t] : []) types.add(String(x));
+        const graph = (node as Record<string, unknown>)["@graph"];
+        if (graph) walk(graph);
+      };
+      walk(JSON.parse(m[1]));
+      jsonLd.push({ types: [...types], valid: true });
+    } catch (err) {
+      jsonLd.push({ types: [], valid: false, error: (err as Error).message });
+    }
+  }
+  const links = new Set<string>();
+  for (const [tag] of html.matchAll(/<a\b[^>]*>/gi)) {
+    const href = attrs(tag).href;
+    if (!href || /^(#|mailto:|tel:|javascript:)/i.test(href)) continue;
+    try {
+      const u = new URL(href, baseUrl);
+      u.hash = "";
+      links.add(u.href);
+    } catch {
+      // unparseable href: skip
+    }
+  }
+  const text = html
+    .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<head\b[\s\S]*?<\/head>/i, " ")
+    .replace(/<[^>]+>/g, " ");
+  const words = decodeEntities(text).match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu);
+  return {
+    h1Count: (html.match(/<h1\b/gi) ?? []).length,
+    wordCount: words?.length ?? 0,
+    links: [...links],
+    jsonLd,
+  };
 }
 
 /** Google's robots.txt rules: most specific user-agent group, longest matching path wins, allow wins ties. */

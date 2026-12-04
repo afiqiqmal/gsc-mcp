@@ -126,3 +126,49 @@ test("wilson95 gives a sane interval", () => {
   const [lo, hi] = wilson95(100, 100);
   assert.ok(lo > 0.96 && hi === 1);
 });
+
+import { brandSplit, ctrAnomalies, toCsv, topWithOthers } from "../dist/analysis.js";
+
+test("groupPage regex uses the first capture group", () => {
+  const re = /\/(en\/)?(moe-school)\//i;
+  assert.equal(groupPage("https://e.com/en/moe-school/x", "regex", 1, /\/((?:en\/)?moe-school)\//i), "en/moe-school");
+  assert.equal(groupPage("https://e.com/about", "regex", 1, re), "(other)");
+});
+
+test("topWithOthers folds the tail", () => {
+  const rows = [{ keys: ["a"], clicks: 5, impressions: 10, position: 1 }, { keys: ["b"], clicks: 2, impressions: 10, position: 3 }, { keys: ["c"], clicks: 1, impressions: 30, position: 7 }];
+  const r = topWithOthers(rows, ["query"], 1);
+  assert.equal(r.othersCount, 2);
+  assert.deepEqual(r.rows[1].keys, ["(others)"]);
+  assert.equal(r.rows[1].clicks, 3);
+  assert.equal(r.rows[1].impressions, 40);
+  assert.equal(r.rows[1].position, 6);
+  assert.equal(topWithOthers(rows, ["query"], 5).othersCount, 0);
+});
+
+test("brandSplit separates brand, non-brand and hidden", () => {
+  const r = brandSplit(
+    [{ keys: ["skoolbeez login"], clicks: 10, impressions: 20 }, { keys: ["school system"], clicks: 1, impressions: 50 }],
+    /skool ?beez/i,
+    { clicks: 15, impressions: 100 },
+  );
+  assert.equal(r.brand.clicks, 10);
+  assert.equal(r.nonBrand.impressions, 50);
+  assert.deepEqual(r.hidden, { clicks: 4, impressions: 30 });
+});
+
+test("ctrAnomalies flags rows far below their position bucket", () => {
+  const rows = [
+    { keys: ["good"], clicks: 300, impressions: 1000, position: 1.2 },
+    { keys: ["bad"], clicks: 10, impressions: 1000, position: 1.4 },
+    { keys: ["tiny"], clicks: 0, impressions: 5, position: 1 },
+  ];
+  const r = ctrAnomalies(rows, { minImpressions: 100, ratio: 0.5, limit: 10 });
+  assert.equal(r.baseline["1"].ctr, 0.1546);
+  assert.deepEqual(r.rows.map((x) => x.keys[0]), ["bad"]);
+  assert.equal(r.rows[0].missedClicks, 145);
+});
+
+test("toCsv escapes quotes, commas, newlines", () => {
+  assert.equal(toCsv(["a", "b"], [["x,y", 'say "hi"'], [1, null]]), 'a,b\n"x,y","say ""hi"""\n1,\n');
+});

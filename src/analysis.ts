@@ -22,7 +22,7 @@ export function metrics(row?: Row): Metrics {
   return {
     clicks: row?.clicks ?? 0,
     impressions: row?.impressions ?? 0,
-    ctr: round(row?.ctr ?? 0),
+    ctr: round(row?.ctr ?? (row?.impressions ? (row.clicks ?? 0) / row.impressions : 0)),
     position: round(row?.position ?? 0, 2),
   };
 }
@@ -89,7 +89,7 @@ export function quickWins(
 }
 
 export type DateGrain = "day" | "week" | "month";
-export type PageGroup = "url" | "host" | "pathPrefix";
+export type PageGroup = "url" | "host" | "pathPrefix" | "regex";
 
 /** week = Monday of the ISO week; month = YYYY-MM. */
 export function bucketDate(day: string, grain: DateGrain): string {
@@ -100,9 +100,16 @@ export function bucketDate(day: string, grain: DateGrain): string {
   return fmt(t - weekday * DAY);
 }
 
-/** host = hostname; pathPrefix = host + first `depth` path segments, e.g. example.com/moe-school/ */
-export function groupPage(url: string, group: PageGroup, depth: number): string {
+/**
+ * host = hostname; pathPrefix = host + first `depth` path segments, e.g. example.com/moe-school/;
+ * regex = first capture group (or whole match) of `regex`, "(other)" when it does not match.
+ */
+export function groupPage(url: string, group: PageGroup, depth: number, regex?: RegExp): string {
   if (group === "url") return url;
+  if (group === "regex") {
+    const m = regex ? url.match(regex) : null;
+    return m ? (m[1] ?? m[0]) : "(other)";
+  }
   let u: URL;
   try {
     u = new URL(url);
@@ -120,7 +127,7 @@ export function groupPage(url: string, group: PageGroup, depth: number): string 
 export function regroup(
   rows: Row[],
   dimensions: string[],
-  opts: { dateGrain: DateGrain; pageGroup: PageGroup; pathDepth: number },
+  opts: { dateGrain: DateGrain; pageGroup: PageGroup; pathDepth: number; regex?: RegExp },
 ): Row[] {
   const dateIdx = dimensions.indexOf("date");
   const pageIdx = dimensions.indexOf("page");
@@ -128,7 +135,7 @@ export function regroup(
   for (const r of rows) {
     const keys = [...(r.keys ?? [])];
     if (dateIdx >= 0) keys[dateIdx] = bucketDate(keys[dateIdx], opts.dateGrain);
-    if (pageIdx >= 0) keys[pageIdx] = groupPage(keys[pageIdx], opts.pageGroup, opts.pathDepth);
+    if (pageIdx >= 0) keys[pageIdx] = groupPage(keys[pageIdx], opts.pageGroup, opts.pathDepth, opts.regex);
     const k = JSON.stringify(keys);
     const a = acc.get(k) ?? { keys, clicks: 0, impressions: 0, weighted: 0 };
     a.clicks += r.clicks ?? 0;
@@ -227,4 +234,82 @@ export function wilson95(successes: number, n: number): [number, number] {
   const centre = p + (z * z) / (2 * n);
   const spread = z * Math.sqrt((p * (1 - p)) / n + (z * z) / (4 * n * n));
   return [round(Math.max(0, (centre - spread) / denom), 3), round(Math.min(1, (centre + spread) / denom), 3)];
+}
+
+/** Sums rows into one: CTR recomputed, position impression-weighted. */
+export function aggregate(rows: Row[]): Metrics {
+  const clicks = rows.reduce((n, r) => n + (r.clicks ?? 0), 0);
+  const impressions = rows.reduce((n, r) => n + (r.impressions ?? 0), 0);
+  const weighted = rows.reduce((n, r) => n + (r.position ?? 0) * (r.impressions ?? 0), 0);
+  return metrics({ clicks, impressions, ctr: impressions ? clicks / impressions : 0, position: impressions ? weighted / impressions : 0 });
+}
+
+/** Keeps the top `n` rows (input order) and folds the rest into one "(others)" row. */
+export function topWithOthers(rows: Row[], dimensions: string[], n: number): { rows: Row[]; othersCount: number } {
+  if (rows.length <= n) return { rows, othersCount: 0 };
+  const rest = rows.slice(n);
+  return {
+    rows: [...rows.slice(0, n), { keys: dimensions.map(() => "(others)"), ...aggregate(rest) }],
+    othersCount: rest.length,
+  };
+}
+
+/** Splits query rows by a brand regex. Hidden queries can't be classified, so they are reported apart. */
+export function brandSplit(queryRows: Row[], brand: RegExp, total?: Row) {
+  const isBrand = queryRows.filter((r) => brand.test(r.keys?.[0] ?? ""));
+  const nonBrand = queryRows.filter((r) => !brand.test(r.keys?.[0] ?? ""));
+  const b = aggregate(isBrand);
+  const nb = aggregate(nonBrand);
+  const t = metrics(total);
+  return {
+    brand: { ...b, queries: isBrand.length },
+    nonBrand: { ...nb, queries: nonBrand.length },
+    ...(total
+      ? {
+          hidden: {
+            clicks: Math.max(t.clicks - b.clicks - nb.clicks, 0),
+            impressions: Math.max(t.impressions - b.impressions - nb.impressions, 0),
+          },
+        }
+      : {}),
+  };
+}
+
+const positionBucket = (p: number) => (p <= 10 ? String(Math.max(1, Math.round(p))) : p <= 20 ? "11-20" : p <= 50 ? "21-50" : "51+");
+
+/**
+ * Flags rows whose CTR is far below this site's own CTR for the same position bucket.
+ * missedClicks = clicks it would have had at the bucket's CTR.
+ */
+export function ctrAnomalies(rows: Row[], opts: { minImpressions: number; ratio: number; limit: number }) {
+  const buckets = new Map<string, { clicks: number; impressions: number }>();
+  for (const r of rows) {
+    const b = buckets.get(positionBucket(r.position ?? 0)) ?? { clicks: 0, impressions: 0 };
+    b.clicks += r.clicks ?? 0;
+    b.impressions += r.impressions ?? 0;
+    buckets.set(positionBucket(r.position ?? 0), b);
+  }
+  const expected = (p: number) => {
+    const b = buckets.get(positionBucket(p));
+    return b?.impressions ? b.clicks / b.impressions : 0;
+  };
+  return {
+    baseline: Object.fromEntries(
+      [...buckets].map(([k, b]) => [k, { ctr: round(b.impressions ? b.clicks / b.impressions : 0), impressions: b.impressions }]),
+    ),
+    rows: rows
+      .map((r) => ({ keys: r.keys ?? [], ...metrics(r), expectedCtr: round(expected(r.position ?? 0)) }))
+      .filter((r) => r.impressions >= opts.minImpressions && r.expectedCtr > 0 && r.ctr < r.expectedCtr * opts.ratio)
+      .map((r) => ({ ...r, missedClicks: Math.round((r.expectedCtr - r.ctr) * r.impressions) }))
+      .sort((a, b) => b.missedClicks - a.missedClicks)
+      .slice(0, opts.limit),
+  };
+}
+
+export function toCsv(columns: string[], rows: unknown[][]): string {
+  const cell = (v: unknown) => {
+    const s = v === null || v === undefined ? "" : String(v);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [columns, ...rows].map((r) => r.map(cell).join(",")).join("\n") + "\n";
 }
