@@ -316,9 +316,10 @@ export function toCsv(columns: string[], rows: unknown[][]): string {
 
 /**
  * Day where clicks shift down the most: the largest drop between the `window`-day
- * means before and after it. Expects rows with keys [date]; undefined with too few days.
+ * means before and after it. Expects rows with keys [date]; undefined with too few
+ * days or when no window before averages minClicksPerDay.
  */
-export function changePoint(daily: Row[], window = 7) {
+export function changePoint(daily: Row[], window = 7, minClicksPerDay = 3) {
   const days = [...daily].sort((a, b) => (a.keys?.[0] ?? "").localeCompare(b.keys?.[0] ?? ""));
   if (days.length < window * 2) return undefined;
   const mean = (from: number, to: number) => days.slice(from, to).reduce((n, r) => n + (r.clicks ?? 0), 0) / (to - from);
@@ -327,7 +328,8 @@ export function changePoint(daily: Row[], window = 7) {
   for (let i = window; i <= days.length - window; i++) {
     const before = mean(i - window, i);
     const after = mean(i, i + window);
-    if (after - before < bestDelta) {
+    // Below minClicksPerDay a "drop" is a handful of clicks: noise, not a date.
+    if (before >= minClicksPerDay && after - before < bestDelta) {
       bestDelta = after - before;
       best = {
         date: days[i].keys?.[0] ?? "",
@@ -508,4 +510,86 @@ export function linkOpportunities(
     });
   }
   return out.sort((a, b) => b.impressions - a.impressions).slice(0, opts.limit);
+}
+
+/** Least-squares slope and R² of ys against 0..n-1. */
+function trend(ys: number[]) {
+  const n = ys.length;
+  const mx = (n - 1) / 2;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (i - mx) * (ys[i] - my);
+    sxx += (i - mx) ** 2;
+    syy += (ys[i] - my) ** 2;
+  }
+  const slope = sxx ? sxy / sxx : 0;
+  return { slope, r2: sxx && syy ? (sxy * sxy) / (sxx * syy) : 0 };
+}
+
+/**
+ * Pages whose clicks fall steadily across months (a trend line, not one sudden drop).
+ * `months` holds one list of page rows (keys [page]) per month, oldest first.
+ * declinePct compares the first and last third of the months; steadiness is the trend's R².
+ */
+export function contentDecay(
+  months: { month: string; rows: Row[] }[],
+  opts: { minClicks: number; minDeclinePct: number; minSteadiness: number; limit: number },
+) {
+  const pages = new Map<string, Metrics[]>();
+  months.forEach(({ rows }, i) => {
+    for (const r of rows) {
+      const page = r.keys?.[0];
+      if (!page) continue;
+      const series = pages.get(page) ?? months.map(() => metrics());
+      series[i] = metrics(r);
+      pages.set(page, series);
+    }
+  });
+  const third = Math.max(1, Math.floor(months.length / 3));
+  const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+  const out = [];
+  for (const [url, series] of pages) {
+    const clicks = series.map((m) => m.clicks);
+    const early = mean(clicks.slice(0, third));
+    const late = mean(clicks.slice(-third));
+    if (early < opts.minClicks || late >= early) continue;
+    const declinePct = round(((late - early) / early) * 100, 1);
+    const t = trend(clicks);
+    if (-declinePct < opts.minDeclinePct || t.slope >= 0 || t.r2 < opts.minSteadiness) continue;
+    const ranked = series.filter((m) => m.impressions > 0);
+    const first = ranked[0];
+    const last = ranked[ranked.length - 1];
+    const earlyImp = mean(series.slice(0, third).map((m) => m.impressions));
+    const lateImp = mean(series.slice(-third).map((m) => m.impressions));
+    out.push({
+      url,
+      declinePct,
+      clicksLostPerMonth: round(early - late, 1),
+      steadiness: round(t.r2, 2),
+      impressionsChangePct: earlyImp ? round(((lateImp - earlyImp) / earlyImp) * 100, 1) : null,
+      positionChange: first && last ? round(last.position - first.position, 2) : null,
+      clicksByMonth: Object.fromEntries(months.map((m, i) => [m.month, clicks[i]])),
+    });
+  }
+  return out.sort((a, b) => b.clicksLostPerMonth - a.clicksLostPerMonth).slice(0, opts.limit);
+}
+
+/** The `count` full calendar months ending with `endMonth` (YYYY-MM), oldest first, as date ranges. */
+export function monthRanges(endMonth: string, count: number) {
+  const [y, m] = endMonth.split("-").map(Number);
+  if (!y || !m || m > 12) throw new Error(`Invalid month ${endMonth}; use YYYY-MM`);
+  return Array.from({ length: count }, (_, i) => {
+    const start = new Date(Date.UTC(y, m - 1 - (count - 1 - i), 1));
+    const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0));
+    return { month: fmt(start.getTime()).slice(0, 7), startDate: fmt(start.getTime()), endDate: fmt(end.getTime()) };
+  });
+}
+
+/** Last full month whose data is final (GSC lags ~3 days), as YYYY-MM. */
+export function lastCompleteMonth(now = Date.now()): string {
+  const d = new Date(now - 3 * DAY);
+  return fmt(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1)).slice(0, 7);
 }

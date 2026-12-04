@@ -6,7 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { aggregate, biggestLosses, brandSplit, changePoint, classifyDrop, incidentsNear, linkOpportunities, shiftDate, cannibalization, compactRows, ctrAnomalies, compareRows, diff, hiddenQueries, metrics, previousPeriod, quickWins, regroup, sortRows, toCsv, topWithOthers, wilson95, } from "./analysis.js";
+import { aggregate, biggestLosses, brandSplit, changePoint, classifyDrop, incidentsNear, linkOpportunities, shiftDate, cannibalization, compactRows, contentDecay, lastCompleteMonth, monthRanges, ctrAnomalies, compareRows, diff, hiddenQueries, metrics, previousPeriod, quickWins, regroup, sortRows, toCsv, topWithOthers, wilson95, } from "./analysis.js";
 import { AUTH_COMMAND, defaultKeyFile, findKeyFile, loadCredentials, runAuthFlow } from "./auth.js";
 import { crawl } from "./crawl.js";
 import { collectSitemapUrls, GOOGLEBOT_UA, mapLimit, parseBody, parseHead, propertyScope, robotsAllows, sample, scopedFetch, } from "./web.js";
@@ -891,7 +891,7 @@ server.registerTool("diagnose_drop", {
         previous: { ...previous, ...p },
         delta: diff(c, p),
         likelyCauses: signals,
-        dropStartedAround: drop ?? "not enough days to tell",
+        dropStartedAround: drop ?? "no clear drop day (too few days, or under 3 clicks a day before it)",
         googleIncidents: incidents instanceof Error ? `Could not read ${STATUS_FEED}: ${incidents.message}` : nearby,
         ...(lastYear ? { lastYear: { ...lastYear, delta: diff(lastYear.current, lastYear.previous) } } : { lastYear: "no data a year ago" }),
         biggestLosses: Object.fromEntries(Object.entries(losses).map(([d, l]) => [
@@ -967,6 +967,75 @@ server.registerTool("internal_link_opportunities", {
         ...(data.complete ? {} : { gscNote: "Over 100k page/query rows; the least-clicked were not used" }),
     };
 }));
+server.registerTool("content_decay", {
+    description: "Find pages whose clicks fall steadily month after month (a trend, not one sudden drop), sorted by clicks lost per month. For each: decline %, steadiness (R² of the trend), impressions change and position change (worse position = losing rankings; steady position with fewer impressions = less demand or SERP features), and clicks per month. Uses one Search Analytics query per month.",
+    inputSchema: {
+        siteUrl,
+        months: z.number().int().min(3).max(16).default(6).describe("Full calendar months to compare"),
+        endMonth: z.string().regex(/^\d{4}-\d{2}$/, "Use YYYY-MM").optional().describe("Last month included; defaults to the last full month with final data"),
+        minClicks: z.number().min(0).default(10).describe("Minimum average monthly clicks in the first third of the months"),
+        minDeclinePct: z.number().min(0).max(100).default(30),
+        minSteadiness: z.number().min(0).max(1).default(0.5).describe("Minimum R² of the downward trend; higher = steadier decline, lower also catches step drops"),
+        type: searchType,
+        limit: z.number().int().min(1).max(200).default(25),
+    },
+}, ({ siteUrl, months, endMonth, minClicks, minDeclinePct, minSteadiness, type, limit }) => run(async () => {
+    const ranges = monthRanges(endMonth ?? lastCompleteMonth(), months);
+    const data = await mapLimit(ranges, 3, async (r) => {
+        const res = await allRows(siteUrl, { startDate: r.startDate, endDate: r.endDate, type, dimensions: ["page"] });
+        return { month: r.month, rows: res.rows, complete: res.complete };
+    });
+    return {
+        months: ranges.map((r) => r.month),
+        decaying: contentDecay(data, { minClicks, minDeclinePct, minSteadiness, limit }),
+        ...(data.every((d) => d.complete) ? {} : { note: "Some months had over 100k pages; the least-clicked were not compared" }),
+    };
+}));
+const promptText = (text) => ({ messages: [{ role: "user", content: { type: "text", text } }] });
+const promptSite = z.string().describe('Search Console property, e.g. "sc-domain:example.com"; leave empty to pick from list_sites').optional();
+server.registerPrompt("seo_audit", { title: "Full SEO audit", description: "Run the main gsc-mcp checks on a property and return a prioritized fix list.", argsSchema: { siteUrl: promptSite } }, ({ siteUrl }) => promptText(`Run a full SEO audit of ${siteUrl || "a Search Console property (call list_sites and ask me which one)"} with the gsc tools. Use the last 28 days ending 3 days ago unless a tool needs another range.
+
+1. search_analytics totals, and compare_periods against the previous 28 days.
+2. quick_wins, ctr_anomalies and cannibalization for opportunities.
+3. content_decay (6 months) and lost_pages for pages losing traffic.
+4. unsubmitted_sitemaps and sitemap_index_audit for indexing coverage.
+5. internal_link_opportunities (it crawls the site; keep maxPages modest on big sites).
+6. page_speed on the 3 pages with the most clicks.
+
+Then write one prioritized list of fixes: each with the evidence (numbers and URLs), the expected impact, and the effort. Put problems that lose traffic now before opportunities. Say which checks failed or were skipped.`));
+server.registerPrompt("traffic_drop", {
+    title: "Why did traffic drop?",
+    description: "Diagnose a drop in clicks and recommend what to do.",
+    argsSchema: {
+        siteUrl: promptSite,
+        startDate: z.string().describe("Start of the dropped period, YYYY-MM-DD; defaults to 28 days ending 3 days ago").optional(),
+        endDate: z.string().describe("End of the dropped period, YYYY-MM-DD").optional(),
+    },
+}, ({ siteUrl, startDate, endDate }) => promptText(`Find out why search traffic dropped for ${siteUrl || "a Search Console property (call list_sites and ask me which one)"}, ${startDate && endDate ? `comparing ${startDate} to ${endDate} with the period before` : "for the last 28 days ending 3 days ago against the 28 days before"}.
+
+1. Call diagnose_drop.
+2. Follow its strongest likely cause:
+   - google_update or ranking: compare_periods by query and page to see which topics lost positions.
+   - page_problems or coverage: lost_pages and check_pages_live on the affected URLs.
+   - ctr: ctr_anomalies for the affected pages.
+   - demand_or_seasonal: confirm with compare_periods against the same period last year.
+3. Answer in plain language: what happened, how sure you are and why, and the 3 to 5 actions to take, most important first. If clicks did not really drop, say so.`));
+server.registerPrompt("monthly_report", {
+    title: "Monthly report",
+    description: "Month-over-month and year-over-year search performance report for stakeholders.",
+    argsSchema: {
+        siteUrl: promptSite,
+        month: z.string().describe("Month to report, YYYY-MM; defaults to the last full month").optional(),
+        brandRegex: z.string().describe("Regex matching brand queries, for a brand vs non-brand split").optional(),
+    },
+}, ({ siteUrl, month, brandRegex }) => promptText(`Write a monthly search performance report for ${siteUrl || "a Search Console property (call list_sites and ask me which one)"} for ${month || "the last full calendar month"}.
+
+1. compare_periods for the month against the previous month, then against the same month last year (pass previousStartDate and previousEndDate).
+2. search_analytics for top 10 queries and top 10 pages${brandRegex ? `, with brandRegex "${brandRegex}" for the brand vs non-brand split` : ""}.
+3. compare_periods by page and by query (limit 10) for the biggest winners and losers.
+4. content_decay ending with that month, limit 5.
+
+Format: a 3-sentence summary first, then a table of clicks, impressions, CTR and position with MoM and YoY change, then winners, losers, decaying pages, and 3 recommended actions. Keep it readable for non-SEO stakeholders.`));
 server.registerTool("page_speed", {
     description: `${pageSpeedProblem ? `NOT READY at server start: ${pageSpeedProblem} Tell the user this instead of calling it. ` : ""}Core Web Vitals from Google's PageSpeed Insights API: real-user field data (CrUX) for the URL and its origin (LCP, INP, CLS, FCP, TTFB with good/needs-improvement/poor), plus the Lighthouse lab score. Takes ~10-30s per URL. Uses the quota of the Google Cloud project behind the key (needs the PageSpeed Insights API enabled there), or PAGESPEED_API_KEY if set.`,
     inputSchema: {

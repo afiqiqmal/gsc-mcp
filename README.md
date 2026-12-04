@@ -23,9 +23,20 @@ MCP server for [Google Search Console](https://search.google.com/search-console)
 | `crawl_site` | Crawl internal links with page and depth limits, throttled (`delayMs`, default 500 ms, raised to robots.txt `Crawl-delay`) and backing off on HTTP 429 using `Retry-After`; pages still rate-limited are reported apart from broken links: status codes, broken links and a page linking to them, fewest incoming links, noindex/canonicalized pages, sitemap URLs the crawl never reached (likely orphans) |
 | `diagnose_drop` | Explain a traffic drop in one call: totals vs the previous period, the day clicks fell, Google core/spam updates and incidents around it (live from the [Search Status Dashboard](https://status.search.google.com/)), whether the same periods last year dipped too (seasonality), the biggest losers by page, query, device, country and search appearance, and for the top losing pages their live HTTP status and URL Inspection result. Returns likely causes, strongest first |
 | `internal_link_opportunities` | Crawl the site and find pages at position 3–20 with impressions but few internal links, each with pages to link from (pages ranking for the same queries that don't link there yet) and the top query as anchor text. Also lists pages with impressions that no crawled page links to |
+| `content_decay` | Pages whose clicks fall steadily month after month (default 6 full months), sorted by clicks lost per month, with decline %, trend steadiness, impressions and position change, and clicks per month |
 | `page_speed` | Core Web Vitals from PageSpeed Insights: real-user (CrUX) LCP, INP, CLS, FCP, TTFB for the URL and origin, plus the Lighthouse score. Checked at startup: if the API isn't enabled or the key is invalid, the tool says how to fix it before anyone calls it |
 | `submit_sitemap` | Submit or resubmit a sitemap (hidden when `GSC_READONLY=true`) |
 | `delete_sitemap` | Remove a sitemap from Search Console (hidden when `GSC_READONLY=true`) |
+
+### Prompts
+
+Ready-made workflows that chain the tools (in Claude Code, type `/` and pick `gsc`):
+
+| Prompt | What it does |
+| --- | --- |
+| `seo_audit` | Runs the main checks and returns one prioritized fix list with evidence, impact and effort |
+| `traffic_drop` | Runs `diagnose_drop`, follows up on the strongest cause, and recommends actions |
+| `monthly_report` | Month-over-month and year-over-year report for stakeholders, with an optional brand split |
 
 Results over 100,000 characters are written to a JSON file (in `GSC_EXPORT_DIR`, default the system temp folder `gsc-mcp-exports`) and the reply gives its path.
 

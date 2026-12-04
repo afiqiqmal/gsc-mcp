@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { biggestLosses, changePoint, classifyDrop, incidentsNear, linkOpportunities, metrics, shiftDate } from "../dist/analysis.js";
+import { biggestLosses, changePoint, classifyDrop, contentDecay, incidentsNear, lastCompleteMonth, linkOpportunities, metrics, monthRanges, shiftDate } from "../dist/analysis.js";
 
 const day = (i) => shiftDate("2026-10-01", i);
 
@@ -16,6 +16,9 @@ test("changePoint finds the day clicks shift down", () => {
   assert.equal(cp.changePct, -60);
   assert.equal(changePoint(daily.slice(0, 13)), undefined);
   assert.equal(changePoint(Array.from({ length: 20 }, (_, i) => ({ keys: [day(i)], clicks: 5 }))), undefined);
+  const tiny = Array.from({ length: 28 }, (_, i) => ({ keys: [day(i)], clicks: i < 17 ? 1 : 0 }));
+  assert.equal(changePoint(tiny), undefined);
+  assert.equal(changePoint(tiny, 7, 0.5).date, day(17));
 });
 
 test("biggestLosses ranks losers and reports how concentrated the loss is", () => {
@@ -104,4 +107,32 @@ test("loadCredentials asks for sign-in when an OAuth client has no token", async
   const creds = loadCredentials(key, true);
   assert.equal(creds.kind, "oauth");
   assert.equal(creds.client, creds.psiClient);
+});
+
+test("contentDecay flags steady decliners, not step drops or growth", () => {
+  const page = (url, clicks) => clicks.map((c, i) => ({ i, row: { keys: [url], clicks: c, impressions: c * 10, position: 5 + i } }));
+  const series = [
+    ...page("decay", [100, 90, 75, 60, 50, 40]),
+    ...page("grow", [10, 20, 30, 40, 50, 60]),
+    ...page("small", [5, 4, 3, 2, 1, 0]),
+    ...page("noisy", [100, 20, 100, 20, 100, 50]),
+  ];
+  const months = monthRanges("2026-11", 6).map((m, i) => ({ month: m.month, rows: series.filter((x) => x.i === i).map((x) => x.row) }));
+  const out = contentDecay(months, { minClicks: 10, minDeclinePct: 30, minSteadiness: 0.5, limit: 10 });
+  assert.deepEqual(out.map((r) => r.url), ["decay"]);
+  assert.equal(out[0].declinePct, -52.6);
+  assert.equal(out[0].clicksLostPerMonth, 50);
+  assert.equal(out[0].positionChange, 5);
+  assert.equal(out[0].clicksByMonth["2026-06"], 100);
+});
+
+test("monthRanges and lastCompleteMonth produce calendar months", () => {
+  assert.deepEqual(monthRanges("2026-03", 2), [
+    { month: "2026-02", startDate: "2026-02-01", endDate: "2026-02-28" },
+    { month: "2026-03", startDate: "2026-03-01", endDate: "2026-03-31" },
+  ]);
+  assert.equal(monthRanges("2027-01", 3)[0].month, "2026-11");
+  assert.throws(() => monthRanges("2026-13", 1));
+  assert.equal(lastCompleteMonth(Date.parse("2026-12-02T00:00:00Z")), "2026-10");
+  assert.equal(lastCompleteMonth(Date.parse("2026-12-10T00:00:00Z")), "2026-11");
 });
