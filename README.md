@@ -21,31 +21,65 @@ Requesting indexing is not available: Google offers no API for it.
 
 ## Setup
 
-1. In [Google Cloud Console](https://console.cloud.google.com/), create or pick a project and enable the **Google Search Console API**.
-2. Create a **service account** (IAM & Admin → Service Accounts), then add a JSON key and download it. Store it outside any git repo.
-3. In Search Console, open each property → Settings → Users and permissions → **Add user** with the service account's email (`...@...iam.gserviceaccount.com`). Use **Full** permission for sitemap submit/delete, **Restricted** for read-only.
+About 10 minutes, once. You need a Google account with access to the Search Console properties.
 
-## Install
+### 1. Create a Google Cloud project
 
-Claude Code:
+1. Open [console.cloud.google.com](https://console.cloud.google.com/).
+2. Click the project picker at the top → **New project** → name it (e.g. `gsc-mcp`) → **Create**. Make sure it is selected.
+
+### 2. Enable the Search Console API
+
+1. Go to **APIs & Services → Library**.
+2. Search **Google Search Console API** → open it → **Enable**.
+
+### 3. Create a service account and key
+
+1. Go to **IAM & Admin → Service Accounts** → **Create service account**.
+2. Name it (e.g. `gsc-mcp`) → **Create and continue** → skip the optional role and user steps → **Done**.
+3. Click the new service account → **Keys** tab → **Add key → Create new key** → **JSON** → **Create**. A `.json` file downloads.
+4. Copy the service account's email (`gsc-mcp@<project>.iam.gserviceaccount.com`); you need it in step 5.
+
+If key creation is blocked, your Google Workspace has the `iam.disableServiceAccountKeyCreation` policy; use a personal Google Cloud project or ask your admin.
+
+### 4. Move the key to the default location
 
 ```bash
-claude mcp add gsc \
-  -e GSC_KEY_FILE=/absolute/path/to/key.json \
-  -- npx -y --allow-git=all github:afiqiqmal/gsc-mcp
+mkdir -p ~/.config/gsc-mcp
+mv ~/Downloads/<downloaded-file>.json ~/.config/gsc-mcp/key.json
+chmod 600 ~/.config/gsc-mcp/key.json
 ```
 
-npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.2.0`.
+Keep it out of any git repo. Anyone with this file can read the properties you grant it.
 
-Other MCP clients (JSON config):
+### 5. Give the service account access in Search Console
+
+For **each** property:
+
+1. Open [Search Console](https://search.google.com/search-console) → pick the property.
+2. **Settings → Users and permissions → Add user**.
+3. Paste the service account email. Permission: **Full** to submit/delete sitemaps, **Restricted** for read-only.
+
+### 6. Add to Claude Code
+
+```bash
+claude mcp add gsc -- npx -y --allow-git=all github:afiqiqmal/gsc-mcp
+```
+
+npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.2.1`.
+
+### 7. Check it works
+
+Start Claude Code, run `/mcp` and confirm `gsc` is connected, then ask *"list my Search Console sites"*. An empty list means step 5 was missed for that property.
+
+### Other MCP clients
 
 ```json
 {
   "mcpServers": {
     "gsc": {
       "command": "npx",
-      "args": ["-y", "--allow-git=all", "github:afiqiqmal/gsc-mcp"],
-      "env": { "GSC_KEY_FILE": "/absolute/path/to/key.json" }
+      "args": ["-y", "--allow-git=all", "github:afiqiqmal/gsc-mcp"]
     }
   }
 }
@@ -53,11 +87,15 @@ Other MCP clients (JSON config):
 
 ## Environment
 
-| Variable | Required | Description |
-| --- | --- | --- |
-| `GSC_KEY_FILE` | yes* | Path to service-account JSON key |
-| `GOOGLE_APPLICATION_CREDENTIALS` | | Used when `GSC_KEY_FILE` is unset |
-| `GSC_READONLY` | | `true` uses the read-only scope and hides write tools |
+All optional.
+
+| Variable | Description |
+| --- | --- |
+| `GSC_KEY_FILE` | Key path, if not at `~/.config/gsc-mcp/key.json` |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Used when neither `GSC_KEY_FILE` nor the default file exists |
+| `GSC_READONLY` | `true` uses the read-only scope and hides write tools |
+
+Key lookup order: `GSC_KEY_FILE` → `~/.config/gsc-mcp/key.json` (or `$XDG_CONFIG_HOME/gsc-mcp/key.json`) → `GOOGLE_APPLICATION_CREDENTIALS`.
 
 ## Development
 

@@ -2,13 +2,18 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { auth, searchconsole } from "@googleapis/searchconsole";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 import { cannibalization, compareRows, diff, metrics, previousPeriod, quickWins } from "./analysis.js";
 const readOnly = process.env.GSC_READONLY === "true";
-const keyFile = process.env.GSC_KEY_FILE ?? process.env.GOOGLE_APPLICATION_CREDENTIALS;
+const defaultKeyFile = join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "gsc-mcp", "key.json");
+const keyFile = process.env.GSC_KEY_FILE ??
+    (existsSync(defaultKeyFile) ? defaultKeyFile : undefined) ??
+    process.env.GOOGLE_APPLICATION_CREDENTIALS;
 if (!keyFile) {
-    console.error("gsc-mcp: set GSC_KEY_FILE (or GOOGLE_APPLICATION_CREDENTIALS) to a service-account JSON key path.");
+    console.error(`gsc-mcp: no service-account key found. Put it at ${defaultKeyFile}, or set GSC_KEY_FILE to its path. Setup: https://github.com/afiqiqmal/gsc-mcp#setup`);
     process.exit(1);
 }
 let credentials;
@@ -31,7 +36,7 @@ const gsc = searchconsole({
         ],
     }),
 });
-const server = new McpServer({ name: "gsc-mcp", version: "0.2.0" });
+const server = new McpServer({ name: "gsc-mcp", version: "0.2.1" });
 const ok = (data) => ({
     content: [{ type: "text", text: JSON.stringify(data ?? { ok: true }, null, 2) }],
 });
