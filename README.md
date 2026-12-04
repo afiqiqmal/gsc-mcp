@@ -28,10 +28,10 @@ Claude Code:
 ```bash
 claude mcp add gsc \
   -e GSC_KEY_FILE=/absolute/path/to/key.json \
-  -- npx -y github:afiqiqmal/gsc-mcp
+  -- npx -y --allow-git=all github:afiqiqmal/gsc-mcp
 ```
 
-Pin a release with `github:afiqiqmal/gsc-mcp#v0.1.0`.
+npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.1.0`.
 
 Other MCP clients (JSON config):
 
@@ -40,7 +40,7 @@ Other MCP clients (JSON config):
   "mcpServers": {
     "gsc": {
       "command": "npx",
-      "args": ["-y", "github:afiqiqmal/gsc-mcp"],
+      "args": ["-y", "--allow-git=all", "github:afiqiqmal/gsc-mcp"],
       "env": { "GSC_KEY_FILE": "/absolute/path/to/key.json" }
     }
   }
