@@ -7,8 +7,12 @@ MCP server for [Google Search Console](https://search.google.com/search-console)
 | Tool | What it does |
 | --- | --- |
 | `list_sites` | Properties the account can access |
-| `search_analytics` | Clicks, impressions, CTR, position by query/page/country/device/date (up to 25k rows, ~16 months, ~2-3 day lag) |
+| `search_analytics` | Clicks, impressions, CTR, position by query/page/country/device/date (up to 25k rows, ~16 months, ~2-3 day lag). `dataState: "all"` includes fresh data to match the dashboard |
 | `inspect_url` | Index status, coverage, canonical, mobile usability, rich results (2,000/day per property) |
+| `compare_periods` | Two date ranges (MoM, YoY; previous period defaults to the same length right before) with totals, deltas and per-query/page changes, marking new and lost rows |
+| `batch_inspect_urls` | Inspect up to 10 URLs at once: verdict, coverage, last crawl, canonical mismatch |
+| `quick_wins` | Queries (or query+page) at position 4–20 with many impressions, optional max CTR |
+| `cannibalization` | Queries where 2+ of your pages compete, with each page's impression share |
 | `list_sitemaps` | Submitted sitemaps |
 | `submit_sitemap` | Submit or resubmit a sitemap (hidden when `GSC_READONLY=true`) |
 | `delete_sitemap` | Remove a sitemap from Search Console (hidden when `GSC_READONLY=true`) |
@@ -31,7 +35,7 @@ claude mcp add gsc \
   -- npx -y --allow-git=all github:afiqiqmal/gsc-mcp
 ```
 
-npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.1.0`.
+npm 12+ blocks git installs by default, hence `--allow-git=all`. Pin a release with `github:afiqiqmal/gsc-mcp#v0.2.0`.
 
 Other MCP clients (JSON config):
 
@@ -60,6 +64,7 @@ Other MCP clients (JSON config):
 ```bash
 npm install
 npm run build   # commit dist/ — npx installs from GitHub use it directly
+npm test
 ```
 
 ## License
